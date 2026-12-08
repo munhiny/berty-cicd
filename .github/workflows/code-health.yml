@@ -1,0 +1,302 @@
+name: Code Health
+
+# Pull-request blocking code health gate.
+#
+# Runs repository-wide hygiene and language checks:
+#   - Pinned scripts/check-secrets.sh against the PR base ref
+#   - Shared scripts/check-hygiene-diff.sh (plain ASCII + no disallowed refs)
+#   - shellcheck -S warning on tracked *.sh files (if any)
+#   - hadolint on tracked *Dockerfile* files (if any, when hadolint/docker available)
+#   - Language checks (auto-detected or comma-separated):
+#       Python: ruff check/format, cyclomatic complexity (max-cc), mypy (if configured),
+#               vulture dead-code check (with optional .github/dead-code-baseline.txt)
+#       Go:     gofmt -l, go vet, go test -race
+#       Node:   npm run lint, tsc --noEmit (if tsconfig.json), npm test
+
+on:
+  workflow_call:
+    inputs:
+      runner-label:
+        description: 'Self-hosted runner label (must match ARC scale set name)'
+        required: true
+        type: string
+      language:
+        description: 'Comma-separated languages: python, go, node, or auto'
+        required: false
+        type: string
+        default: auto
+      secrets-profile:
+        description: 'Profile for check-secrets.sh: code or network'
+        required: false
+        type: string
+        default: code
+      dead-code:
+        description: 'Run vulture dead-code check for Python projects'
+        required: false
+        type: boolean
+        default: true
+      max-cc:
+        description: 'Maximum allowed Python McCabe cyclomatic complexity (0 disables)'
+        required: false
+        type: number
+        default: 15
+      cicd-ref:
+        description: 'Ref of munhiny/berty-cicd to fetch shared scripts from'
+        required: false
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  code-health:
+    runs-on: ${{ inputs.runner-label }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch shared scripts
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: munhiny/berty-cicd
+          ref: ${{ inputs.cicd-ref }}
+          path: .berty-cicd
+
+      - name: Resolve base ref
+        id: base
+        env:
+          PR_BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PR_BASE_REF" ]; then
+            git fetch --no-tags origin "$PR_BASE_REF"
+            BASE_REF="origin/${PR_BASE_REF}"
+          elif [ -n "$DEFAULT_BRANCH" ] && git rev-parse --verify "origin/${DEFAULT_BRANCH}" >/dev/null 2>&1; then
+            BASE_REF="origin/${DEFAULT_BRANCH}"
+            if [ "$(git rev-parse HEAD)" = "$(git rev-parse "$BASE_REF")" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              BASE_REF="HEAD~1"
+            fi
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_REF="HEAD~1"
+          else
+            echo "::error::unable to determine base ref for diff checks" >&2
+            exit 2
+          fi
+          echo "ref=$BASE_REF" >> "$GITHUB_OUTPUT"
+          echo "Using base ref: $BASE_REF"
+
+      - name: Secrets scan
+        env:
+          BASE_REF: ${{ steps.base.outputs.ref }}
+          SECRETS_PROFILE: ${{ inputs.secrets-profile }}
+        run: |
+          set -euo pipefail
+          bash .berty-cicd/scripts/check-secrets.sh --profile "$SECRETS_PROFILE" "$BASE_REF"
+
+      - name: Diff hygiene check
+        env:
+          BASE_REF: ${{ steps.base.outputs.ref }}
+        run: |
+          set -euo pipefail
+          bash .berty-cicd/scripts/check-hygiene-diff.sh "$BASE_REF"
+
+      - name: ShellCheck on tracked shell scripts
+        run: |
+          set -euo pipefail
+          mapfile -t SH_FILES < <(git ls-files '*.sh')
+          if [ "${#SH_FILES[@]}" -eq 0 ]; then
+            echo "No tracked *.sh files, skipping shellcheck"
+            exit 0
+          fi
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S warning "${SH_FILES[@]}"
+          elif command -v docker >/dev/null 2>&1; then
+            docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck-alpine:v0.10.0 \
+              shellcheck -S warning "${SH_FILES[@]}"
+          else
+            echo "::error::tracked *.sh files exist but neither shellcheck nor docker is available" >&2
+            exit 1
+          fi
+
+      - name: Hadolint on Dockerfiles
+        run: |
+          set -euo pipefail
+          mapfile -t DOCKERFILES < <(git ls-files '*Dockerfile*')
+          if [ "${#DOCKERFILES[@]}" -eq 0 ]; then
+            echo "No tracked Dockerfiles, skipping hadolint"
+            exit 0
+          fi
+          if command -v hadolint >/dev/null 2>&1; then
+            hadolint "${DOCKERFILES[@]}"
+          elif command -v docker >/dev/null 2>&1; then
+            for df in "${DOCKERFILES[@]}"; do
+              echo "Linting $df"
+              docker run --rm -i hadolint/hadolint:v2.12.0-alpine < "$df"
+            done
+          else
+            echo "::notice::hadolint and docker are not available; skipping Dockerfile lint"
+          fi
+
+      - name: Detect languages
+        id: detect
+        env:
+          REQ_LANGS: ${{ inputs.language }}
+        run: |
+          set -euo pipefail
+          LANGS="$REQ_LANGS"
+          if [ "$LANGS" = "auto" ]; then
+            LANGS=""
+            if [ -f pyproject.toml ] || [ -f uv.lock ] || [ -f requirements.txt ] || [ -n "$(git ls-files '*.py' | head -n 1)" ]; then
+              LANGS="${LANGS},python"
+            fi
+            if [ -f go.mod ]; then
+              LANGS="${LANGS},go"
+            fi
+            if [ -f package.json ]; then
+              LANGS="${LANGS},node"
+            fi
+            LANGS="${LANGS#,}"
+          fi
+          echo "langs=$LANGS" >> "$GITHUB_OUTPUT"
+          echo "Detected languages: $LANGS"
+
+      # --- Python ---
+      - name: Python - install uv
+        if: contains(steps.detect.outputs.langs, 'python')
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+
+      - name: Python - sync dependencies
+        if: contains(steps.detect.outputs.langs, 'python')
+        run: |
+          set -euo pipefail
+          if [ -f uv.lock ]; then
+            uv sync --frozen --group dev
+          elif [ -f pyproject.toml ]; then
+            uv sync --group dev
+          fi
+
+      - name: Python - ruff lint, format, and complexity
+        if: contains(steps.detect.outputs.langs, 'python')
+        env:
+          MAX_CC: ${{ inputs.max-cc }}
+        run: |
+          set -euo pipefail
+          if [ -f pyproject.toml ] && uv run ruff --version >/dev/null 2>&1; then
+            RUFF=(uv run ruff)
+          else
+            RUFF=(uv tool run ruff@0.13.0)
+          fi
+          "${RUFF[@]}" check --exclude .berty-cicd .
+          "${RUFF[@]}" format --check --exclude .berty-cicd .
+          if [ "$MAX_CC" -gt 0 ]; then
+            "${RUFF[@]}" check --exclude .berty-cicd --select C901 \
+              --config "lint.mccabe.max-complexity=${MAX_CC}" .
+          fi
+
+      - name: Python - mypy (if configured)
+        if: contains(steps.detect.outputs.langs, 'python')
+        run: |
+          set -euo pipefail
+          HAS_MYPY=false
+          if [ -f mypy.ini ] || [ -f .mypy.ini ]; then
+            HAS_MYPY=true
+          elif [ -f pyproject.toml ] && grep -qE '^\[tool\.mypy' pyproject.toml; then
+            HAS_MYPY=true
+          fi
+          if [ "$HAS_MYPY" != "true" ]; then
+            echo "mypy not configured, skipping"
+            exit 0
+          fi
+          if uv run mypy --version >/dev/null 2>&1; then
+            uv run mypy .
+          else
+            uvx mypy .
+          fi
+
+      - name: Python - vulture dead-code check
+        if: contains(steps.detect.outputs.langs, 'python') && inputs.dead-code
+        run: |
+          set -euo pipefail
+          VULTURE_OUT=$(mktemp)
+          trap 'rm -f "$VULTURE_OUT"' EXIT
+          set +e
+          uvx vulture . --min-confidence 80 \
+            --exclude '.git,.venv,venv,node_modules,dist,build,.berty-cicd,__pycache__' \
+            > "$VULTURE_OUT"
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
+            echo "vulture: no dead code found"
+            exit 0
+          fi
+          if [ "$RC" -ne 3 ]; then
+            cat "$VULTURE_OUT"
+            exit "$RC"
+          fi
+          if [ -f .github/dead-code-baseline.txt ]; then
+            BASELINE_PATTERNS=$(mktemp)
+            trap 'rm -f "$VULTURE_OUT" "$BASELINE_PATTERNS"' EXIT
+            grep -vE '^\s*(#|$)' .github/dead-code-baseline.txt > "$BASELINE_PATTERNS" || true
+            if [ -s "$BASELINE_PATTERNS" ]; then
+              NEW_FINDINGS=$(grep -vxFf "$BASELINE_PATTERNS" "$VULTURE_OUT" || true)
+            else
+              NEW_FINDINGS=$(cat "$VULTURE_OUT")
+            fi
+            if [ -z "$NEW_FINDINGS" ]; then
+              echo "vulture: all findings covered by .github/dead-code-baseline.txt"
+              exit 0
+            fi
+            echo "vulture: new dead-code findings not in .github/dead-code-baseline.txt:"
+            printf '%s\n' "$NEW_FINDINGS"
+            exit 1
+          fi
+          cat "$VULTURE_OUT"
+          exit 1
+
+      # --- Go ---
+      - name: Go - setup
+        if: contains(steps.detect.outputs.langs, 'go')
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Go - gofmt, go vet, go test -race
+        if: contains(steps.detect.outputs.langs, 'go')
+        run: |
+          set -euo pipefail
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "gofmt needed on:"
+            printf '%s\n' "$UNFORMATTED"
+            exit 1
+          fi
+          go vet ./...
+          go test -race ./...
+
+      # --- Node.js ---
+      - name: Node - setup
+        if: contains(steps.detect.outputs.langs, 'node')
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Node - install, lint, typecheck, test
+        if: contains(steps.detect.outputs.langs, 'node')
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          if node -e 'const s = require("./package.json").scripts || {}; process.exit(s.lint ? 0 : 1)'; then
+            npm run lint
+          fi
+          if [ -f tsconfig.json ]; then
+            npx tsc --noEmit
+          fi
+          if node -e 'const s = (require("./package.json").scripts || {}).test || ""; process.exit(s && !/no test specified/i.test(s) ? 0 : 1)'; then
+            CI=true npm test
+          fi

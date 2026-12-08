@@ -59,13 +59,24 @@ on:
         required: false
         type: string
         default: '.'
+      strict-lint:
+        description: 'Fail the audit job when Python ruff lint or formatting checks fail'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
 
 jobs:
   audit:
     if: ${{ !inputs.skip-audit }}
     runs-on: ${{ inputs.runner-label }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Detect languages
         id: detect
@@ -82,7 +93,7 @@ jobs:
           echo "Detected languages: $LANGS"
 
       # --- Node.js ---
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: contains(steps.detect.outputs.langs, 'node')
         with:
           node-version: '22'
@@ -96,14 +107,34 @@ jobs:
         if: contains(steps.detect.outputs.langs, 'node')
         working-directory: ${{ inputs.node-working-directory }}
         run: |
-          if grep -q '"lint"' package.json 2>/dev/null; then
+          if node -e 'const s = require("./package.json").scripts || {}; process.exit(s.lint ? 0 : 1)'; then
             npm run lint
           else
             echo "No lint script, skipping"
           fi
 
+      - name: Node - typecheck
+        if: contains(steps.detect.outputs.langs, 'node')
+        working-directory: ${{ inputs.node-working-directory }}
+        run: |
+          if node -e 'const s = require("./package.json").scripts || {}; process.exit(s.typecheck ? 0 : 1)'; then
+            npm run typecheck
+          else
+            echo "No typecheck script, skipping"
+          fi
+
+      - name: Node - test
+        if: contains(steps.detect.outputs.langs, 'node')
+        working-directory: ${{ inputs.node-working-directory }}
+        run: |
+          if node -e 'const s = (require("./package.json").scripts || {}).test || ""; process.exit(s && !/no test specified/i.test(s) ? 0 : 1)'; then
+            CI=true npm test
+          else
+            echo "No non-stub test script, skipping"
+          fi
+
       # --- Go ---
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: contains(steps.detect.outputs.langs, 'go')
         with:
           go-version-file: ${{ inputs.go-working-directory }}/go.mod
@@ -115,20 +146,22 @@ jobs:
           go mod verify
           go mod tidy -diff 2>&1 || echo "::warning::go.mod/go.sum not tidy"
 
-      - name: Go - test
+      - name: Go - vet and test
         if: contains(steps.detect.outputs.langs, 'go')
         working-directory: ${{ inputs.go-working-directory }}
         run: |
-          # Build frontend first if it exists (needed for go:embed)
+          # Build frontend first if it exists (needed for go:embed); use subshell to preserve cwd.
           if [ -f "${{ inputs.node-working-directory }}/package.json" ] && [ "${{ inputs.node-working-directory }}" != "." ]; then
-            cd "${{ inputs.node-working-directory }}" && npm ci && npm run build && cd ..
+            (cd "${{ inputs.node-working-directory }}" && npm ci && npm run build)
           fi
+          go vet ./...
           go test ./...
+          go test -race ./...
 
       # --- Python ---
       - name: Python - install uv
         if: contains(steps.detect.outputs.langs, 'python')
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
 
       - name: Python - install deps
         if: contains(steps.detect.outputs.langs, 'python')
@@ -143,23 +176,48 @@ jobs:
 
       - name: Python - ruff lint + format
         if: contains(steps.detect.outputs.langs, 'python')
+        env:
+          STRICT_LINT: ${{ inputs.strict-lint }}
         run: |
-          uv run ruff check . || true
-          uv run ruff format --check . || true
+          set -euo pipefail
+          if uv run ruff --version >/dev/null 2>&1; then
+            RUFF=(uv run ruff)
+          elif [ "$STRICT_LINT" = "true" ]; then
+            RUFF=(uvx ruff)
+          else
+            echo "ruff not installed in project venv and strict-lint is false, skipping"
+            exit 0
+          fi
+          if [ "$STRICT_LINT" = "true" ]; then
+            "${RUFF[@]}" check .
+            "${RUFF[@]}" format --check .
+          else
+            "${RUFF[@]}" check . || echo "::warning::ruff check failed (strict-lint=false)"
+            "${RUFF[@]}" format --check . || echo "::warning::ruff format --check failed (strict-lint=false)"
+          fi
 
       - name: Python - pytest
         if: contains(steps.detect.outputs.langs, 'python')
         run: |
+          set -euo pipefail
           if uv run python -c "import pytest" 2>/dev/null; then
             uv run pytest
+          elif [ -d tests ] || [ -d test ]; then
+            echo "::error::tests directory found but pytest is not installed in the project environment" >&2
+            exit 1
+          else
+            echo "No tests directory and pytest not installed, skipping"
           fi
 
   build:
     needs: [audit]
     if: always() && (needs.audit.result == 'success' || needs.audit.result == 'skipped')
     runs-on: ${{ inputs.runner-label }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Build image
         if: inputs.platforms == ''
@@ -182,7 +240,7 @@ jobs:
       # to $BUILDPLATFORM, final stages COPY-only for foreign arches.
       - name: Set up Buildx
         if: inputs.platforms != ''
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           # The cluster registry is plain HTTP; buildx pushes directly from
           # buildkitd, which needs its own insecure-registry marking.

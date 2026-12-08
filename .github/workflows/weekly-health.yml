@@ -1,0 +1,134 @@
+name: Weekly Health Audit
+
+# Scheduled weekly repository health report.
+#
+# Runs scripts/weekly-health-report.py to report:
+#   - Files > max-loc lines (default 800)
+#   - Python functions with AST cyclomatic complexity > max-cc (default 15)
+#   - .vuln-ignore entries expired or expiring within expiring-days (default 14)
+#   - Remaining entries in .github/dead-code-baseline.txt
+#   - Floating Docker :latest tags in Dockerfiles
+#   - Unpinned GitHub Action tags (@v4/@v5)
+#   - Workflow jobs with runs-on missing timeout-minutes
+#
+# Writes a Markdown report to $GITHUB_STEP_SUMMARY and, when open-issue is
+# true, maintains a single rolling [weekly-health] issue while findings exist.
+
+on:
+  workflow_call:
+    inputs:
+      runner-label:
+        description: 'Self-hosted runner label (must match ARC scale set name)'
+        required: true
+        type: string
+      cicd-ref:
+        description: 'Ref of munhiny/berty-cicd to fetch weekly-health-report.py from'
+        required: false
+        type: string
+        default: main
+      max-loc:
+        description: 'Line-count threshold for large file warnings'
+        required: false
+        type: number
+        default: 800
+      max-cc:
+        description: 'Cyclomatic complexity threshold for Python functions'
+        required: false
+        type: number
+        default: 15
+      expiring-days:
+        description: 'Warn on .vuln-ignore entries expiring within this many days'
+        required: false
+        type: number
+        default: 14
+      open-issue:
+        description: 'Open or update a single rolling [weekly-health] issue when findings exist'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  weekly-health:
+    runs-on: ${{ inputs.runner-label }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Fetch shared report script
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: munhiny/berty-cicd
+          ref: ${{ inputs.cicd-ref }}
+          path: .berty-cicd
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+
+      - name: Run weekly health report
+        id: report
+        env:
+          MAX_LOC: ${{ inputs.max-loc }}
+          MAX_CC: ${{ inputs.max-cc }}
+          EXPIRING_DAYS: ${{ inputs.expiring-days }}
+        run: |
+          set -euo pipefail
+          uv run --no-project --python 3.12 .berty-cicd/scripts/weekly-health-report.py \
+            --root . \
+            --max-loc "$MAX_LOC" \
+            --max-cc "$MAX_CC" \
+            --expiring-days "$EXPIRING_DAYS" \
+            --summary-file /tmp/weekly-health-report.md \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Ensure GitHub CLI is available
+        if: inputs.open-issue
+        run: |
+          set -euo pipefail
+          if command -v gh >/dev/null 2>&1; then
+            gh --version
+            exit 0
+          fi
+          GH_VERSION="2.63.2"
+          case "$(uname -m)" in
+            x86_64) ARCH="amd64" ;;
+            aarch64|arm64) ARCH="arm64" ;;
+            *) echo "::error::unsupported architecture $(uname -m) for gh CLI install"; exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${ARCH}.tar.gz" \
+            -o /tmp/gh.tar.gz
+          mkdir -p /tmp/gh-cli
+          tar -xzf /tmp/gh.tar.gz -C /tmp/gh-cli --strip-components=1
+          echo "/tmp/gh-cli/bin" >> "$GITHUB_PATH"
+
+      - name: Sync rolling weekly-health issue
+        if: inputs.open-issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HAS_FINDINGS: ${{ steps.report.outputs.has_findings }}
+        run: |
+          set -euo pipefail
+          TITLE="[weekly-health] Weekly repository health report"
+          EXISTING=$(gh issue list --repo "$REPO" --state open --search "in:title \"[weekly-health]\"" \
+            --json number,title --jq '.[] | select(.title == "[weekly-health] Weekly repository health report") | .number' \
+            | head -n 1 || true)
+
+          if [ "$HAS_FINDINGS" = "true" ]; then
+            if [ -n "$EXISTING" ]; then
+              gh issue edit "$EXISTING" --repo "$REPO" --body-file /tmp/weekly-health-report.md
+              echo "::notice::updated rolling weekly-health issue #$EXISTING"
+            else
+              gh issue create --repo "$REPO" --title "$TITLE" --body-file /tmp/weekly-health-report.md
+            fi
+          elif [ -n "$EXISTING" ]; then
+            gh issue close "$EXISTING" --repo "$REPO" \
+              --comment "All weekly health checks are now clean."
+            echo "::notice::closed resolved weekly-health issue #$EXISTING"
+          fi

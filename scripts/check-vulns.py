@@ -33,9 +33,10 @@ The id may be any of a finding's ids (GHSA-..., CVE-..., PYSEC-..., GO-...).
 An expired line no longer suppresses anything and is reported.
 
 Usage:
-  check-vulns.py [--root DIR] [--all-deps]
+  check-vulns.py [--root DIR] [--all-deps] [--check-expiring-days N]
 
-  --all-deps   dev and test dependencies block too
+  --all-deps              dev and test dependencies block too
+  --check-expiring-days N warn on .vuln-ignore entries expiring within N days (0 = off)
 
 Exit codes: 0 nothing blocking, 1 blocking findings, 2 the check could not
 run (a scanner or the network failed). 2 is not a pass.
@@ -43,6 +44,7 @@ run (a scanner or the network failed). 2 is not a pass.
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -57,8 +59,21 @@ from pathlib import Path
 BLOCKING = {"high", "critical"}
 # Worst first when several advisories hit one package; unknown counts as blocking.
 RANK = {"critical": 0, "high": 1, "unknown": 2, "moderate": 3, "medium": 3, "low": 4}
-SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "vendor", "dist", "build", "__pycache__",
-             ".berty-cicd", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "vendor",
+    "dist",
+    "build",
+    "__pycache__",
+    ".berty-cicd",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+}
 OSV_URL = "https://api.osv.dev/v1/vulns/"
 GH_ADVISORIES_URL = "https://api.github.com/advisories?cve_id="
 
@@ -75,8 +90,15 @@ def run(cmd, cwd, ok_codes=(0,)):
     except subprocess.TimeoutExpired as exc:
         raise CheckError("%s timed out in %s" % (" ".join(cmd[:3]), cwd)) from exc
     if p.returncode not in ok_codes:
-        raise CheckError("%s failed in %s (exit %d): %s" % (" ".join(cmd[:3]), cwd, p.returncode,
-                                                           (p.stderr or p.stdout).strip()[-600:]))
+        raise CheckError(
+            "%s failed in %s (exit %d): %s"
+            % (
+                " ".join(cmd[:3]),
+                cwd,
+                p.returncode,
+                (p.stderr or p.stdout).strip()[-600:],
+            )
+        )
     return p
 
 
@@ -94,7 +116,9 @@ def osv_record(vuln_id):
     except urllib.error.HTTPError as exc:
         exc.close()
         if exc.code != 404:
-            raise CheckError("OSV lookup of %s failed: HTTP %d" % (vuln_id, exc.code)) from exc
+            raise CheckError(
+                "OSV lookup of %s failed: HTTP %d" % (vuln_id, exc.code)
+            ) from exc
         rec = None
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         raise CheckError("OSV lookup of %s failed: %s" % (vuln_id, exc)) from exc
@@ -104,7 +128,9 @@ def osv_record(vuln_id):
 
 def github_severity(cve):
     """GitHub's severity for a CVE, or None (not found, or the API refused)."""
-    req = urllib.request.Request(GH_ADVISORIES_URL + cve, headers={"Accept": "application/vnd.github+json"})
+    req = urllib.request.Request(
+        GH_ADVISORIES_URL + cve, headers={"Accept": "application/vnd.github+json"}
+    )
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token:
         req.add_header("Authorization", "Bearer " + token)
@@ -116,7 +142,11 @@ def github_severity(cve):
         return None  # left unknown, which blocks
     except (urllib.error.URLError, TimeoutError, ValueError):
         return None
-    sevs = [row.get("severity") for row in rows if isinstance(row, dict) and row.get("severity") not in (None, "unknown")]
+    sevs = [
+        row.get("severity")
+        for row in rows
+        if isinstance(row, dict) and row.get("severity") not in (None, "unknown")
+    ]
     return sevs[0] if sevs else None
 
 
@@ -135,7 +165,9 @@ def severity_of(ids):
         sev = (rec.get("database_specific") or {}).get("severity")
         if isinstance(sev, str) and sev:
             return sev.lower()
-        queue += [a for a in rec.get("aliases", []) if a.startswith("GHSA-") and a not in seen]
+        queue += [
+            a for a in rec.get("aliases", []) if a.startswith("GHSA-") and a not in seen
+        ]
     for cve in sorted(i for i in ids if i.startswith("CVE-")):
         sev = github_severity(cve)
         if sev:
@@ -145,13 +177,19 @@ def severity_of(ids):
 
 # ---- findings --------------------------------------------------------------
 
+
 class Group:
     """Every finding for one package version in one project."""
 
     def __init__(self, items):
         first = items[0]
         self.items = items
-        self.project, self.ecosystem, self.package, self.version = first.project, first.ecosystem, first.package, first.version
+        self.project, self.ecosystem, self.package, self.version = (
+            first.project,
+            first.ecosystem,
+            first.package,
+            first.version,
+        )
         self.shipped = first.shipped
         self.severity = min((f.severity for f in items), key=lambda v: RANK.get(v, 2))
 
@@ -161,16 +199,32 @@ class Group:
     def line(self):
         where = "shipped" if self.shipped else "dev/test"
         live = [f for f in self.items if not f.ignored]
-        ids = [f.ids[0] if not [i for i in f.ids if i.startswith("GHSA-")] else
-               [i for i in f.ids if i.startswith("GHSA-")][0] for f in live] or [self.items[0].ids[0]]
-        fixes = sorted({f.fix.strip() for f in live if f.fix.strip()},
-                       key=lambda v: [int(n) for n in re.findall(r"\d+", v)])
+        ids = [
+            f.ids[0]
+            if not [i for i in f.ids if i.startswith("GHSA-")]
+            else [i for i in f.ids if i.startswith("GHSA-")][0]
+            for f in live
+        ] or [self.items[0].ids[0]]
+        fixes = sorted(
+            {f.fix.strip() for f in live if f.fix.strip()},
+            key=lambda v: [int(n) for n in re.findall(r"\d+", v)],
+        )
         text = "%s %s %s@%s [%s, %s] %d advisor%s: %s" % (
-            self.project, self.ecosystem, self.package, self.version, self.severity, where,
-            len(live), "y" if len(live) == 1 else "ies", ", ".join(ids[:4]) + (", ..." if len(ids) > 4 else ""))
+            self.project,
+            self.ecosystem,
+            self.package,
+            self.version,
+            self.severity,
+            where,
+            len(live),
+            "y" if len(live) == 1 else "ies",
+            ", ".join(ids[:4]) + (", ..." if len(ids) > 4 else ""),
+        )
         if fixes:
             text += " (fix: %s)" % fixes[-1]
-        title = next((f.title for f in live if f.title and not f.title.startswith("#")), "")
+        title = next(
+            (f.title for f in live if f.title and not f.title.startswith("#")), ""
+        )
         if len(live) == 1 and title:
             text += " - " + title[:110]
         ignored = [f for f in self.items if f.ignored]
@@ -180,27 +234,39 @@ class Group:
 
 
 class Finding:
-    def __init__(self, project, ecosystem, package, version, ids, severity, shipped, title="", fix=""):
-        self.project, self.ecosystem, self.package, self.version = project, ecosystem, package, version
-        self.ids, self.severity, self.shipped, self.title, self.fix = ids, severity, shipped, title, fix
+    def __init__(
+        self,
+        project,
+        ecosystem,
+        package,
+        version,
+        ids,
+        severity,
+        shipped,
+        title="",
+        fix="",
+    ):
+        self.project, self.ecosystem, self.package, self.version = (
+            project,
+            ecosystem,
+            package,
+            version,
+        )
+        self.ids, self.severity, self.shipped, self.title, self.fix = (
+            ids,
+            severity,
+            shipped,
+            title,
+            fix,
+        )
         self.ignored = None  # the .vuln-ignore reason when suppressed
 
     def blocks(self, all_deps):
         if self.ignored:
             return False
-        return (self.shipped or all_deps) and (self.severity in BLOCKING or self.severity == "unknown")
-
-    def line(self):
-        where = "shipped" if self.shipped else "dev/test"
-        text = "%s %s %s@%s [%s, %s] %s" % (self.project, self.ecosystem, self.package, self.version,
-                                            self.severity, where, ", ".join(self.ids[:3]))
-        if self.fix:
-            text += " (fix: %s)" % self.fix.strip()
-        if self.title:
-            text += " - " + self.title[:120]
-        if self.ignored:
-            text += " (ignored: %s)" % self.ignored
-        return text
+        return (self.shipped or all_deps) and (
+            self.severity in BLOCKING or self.severity == "unknown"
+        )
 
 
 def rel(root, path):
@@ -208,7 +274,12 @@ def rel(root, path):
     return "." if r == "." else r
 
 
+def proj_hash(proj):
+    return hashlib.sha256(proj.encode("utf-8")).hexdigest()[:16]
+
+
 # ---- node ------------------------------------------------------------------
+
 
 def npm_audit(cwd, omit_dev):
     cmd = ["npm", "audit", "--json"] + (["--omit=dev"] if omit_dev else [])
@@ -216,9 +287,13 @@ def npm_audit(cwd, omit_dev):
     try:
         data = json.loads(p.stdout or "{}")
     except ValueError as exc:
-        raise CheckError("npm audit in %s printed no JSON: %s" % (cwd, p.stderr.strip()[-300:])) from exc
+        raise CheckError(
+            "npm audit in %s printed no JSON: %s" % (cwd, p.stderr.strip()[-300:])
+        ) from exc
     if "error" in data:
-        raise CheckError("npm audit in %s: %s" % (cwd, data["error"].get("summary", data["error"])))
+        raise CheckError(
+            "npm audit in %s: %s" % (cwd, data["error"].get("summary", data["error"]))
+        )
     return data.get("vulnerabilities") or {}
 
 
@@ -248,7 +323,11 @@ def node_findings(root, d):
     out = []
     for name, v in everything.items():
         fix = v.get("fixAvailable")
-        fix = "%s %s" % (fix.get("name", ""), fix.get("version", "")) if isinstance(fix, dict) else ""
+        fix = (
+            "%s %s" % (fix.get("name", ""), fix.get("version", ""))
+            if isinstance(fix, dict)
+            else ""
+        )
         direct = any(isinstance(x, dict) for x in v.get("via", []))
         advisories = npm_advisories(everything, name)
         unique = {}
@@ -256,47 +335,117 @@ def node_findings(root, d):
             unique.setdefault(a.get("url") or a.get("title") or name, a)
         if not unique:
             # npm named no advisory at all; the package is the only handle.
-            out.append(Finding(proj, "npm", name, v.get("range", ""), [name], (v.get("severity") or "unknown").lower(),
-                               name in shipped, "", fix))
+            out.append(
+                Finding(
+                    proj,
+                    "npm",
+                    name,
+                    v.get("range", ""),
+                    [name],
+                    (v.get("severity") or "unknown").lower(),
+                    name in shipped,
+                    "",
+                    fix,
+                )
+            )
             continue
         for key, a in unique.items():
             gid = a["url"].rsplit("/", 1)[-1] if a.get("url") else key
-            title = a.get("title", "") if direct else "through %s: %s" % (a.get("name", "?"), a.get("title", ""))
-            out.append(Finding(proj, "npm", name, v.get("range", ""), [gid], (a.get("severity") or "unknown").lower(),
-                               name in shipped, title, fix))
+            title = (
+                a.get("title", "")
+                if direct
+                else "through %s: %s" % (a.get("name", "?"), a.get("title", ""))
+            )
+            out.append(
+                Finding(
+                    proj,
+                    "npm",
+                    name,
+                    v.get("range", ""),
+                    [gid],
+                    (a.get("severity") or "unknown").lower(),
+                    name in shipped,
+                    title,
+                    fix,
+                )
+            )
     return out
 
 
 # ---- python ----------------------------------------------------------------
 
+
 def pip_audit(req_file, cwd):
-    p = run(["uvx", "pip-audit", "-r", str(req_file), "--no-deps", "--disable-pip", "--format", "json",
-             "--progress-spinner", "off"], cwd, ok_codes=(0, 1))
+    p = run(
+        [
+            "uvx",
+            "pip-audit",
+            "-r",
+            str(req_file),
+            "--no-deps",
+            "--disable-pip",
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+        ],
+        cwd,
+        ok_codes=(0, 1),
+    )
     try:
         data = json.loads(p.stdout or "{}")
     except ValueError as exc:
-        raise CheckError("pip-audit in %s printed no JSON: %s" % (cwd, p.stderr.strip()[-300:])) from exc
-    return [(dep["name"], dep.get("version", ""), v) for dep in data.get("dependencies", []) for v in dep.get("vulns", [])]
+        raise CheckError(
+            "pip-audit in %s printed no JSON: %s" % (cwd, p.stderr.strip()[-300:])
+        ) from exc
+    return [
+        (dep["name"], dep.get("version", ""), v)
+        for dep in data.get("dependencies", [])
+        for v in dep.get("vulns", [])
+    ]
 
 
 def python_findings_from(proj, cwd, req_file, shipped):
     out = []
     for name, version, v in pip_audit(req_file, cwd):
         ids = [v["id"]] + list(v.get("aliases", []))
-        out.append(Finding(proj, "pypi", name, version, ids, severity_of(ids), shipped,
-                           (v.get("description") or "").split("\n")[0], ", ".join(v.get("fix_versions", []))))
+        out.append(
+            Finding(
+                proj,
+                "pypi",
+                name,
+                version,
+                ids,
+                severity_of(ids),
+                shipped,
+                (v.get("description") or "").split("\n")[0],
+                ", ".join(v.get("fix_versions", [])),
+            )
+        )
     return out
 
 
 def uv_findings(root, d, tmp):
     proj = rel(root, d)
-    base = ["uv", "export", "--frozen", "--no-hashes", "--no-emit-project", "--format", "requirements-txt"]
-    shipped_req = Path(tmp) / ("ship-%d.txt" % abs(hash(proj)))
-    all_req = Path(tmp) / ("all-%d.txt" % abs(hash(proj)))
+    tag = proj_hash(proj)
+    base = [
+        "uv",
+        "export",
+        "--frozen",
+        "--no-hashes",
+        "--no-emit-project",
+        "--format",
+        "requirements-txt",
+    ]
+    shipped_req = Path(tmp) / ("ship-%s.txt" % tag)
+    all_req = Path(tmp) / ("all-%s.txt" % tag)
     run(base + ["--no-dev", "-o", str(shipped_req)], d)
     run(base + ["--all-groups", "-o", str(all_req)], d)
-    names = {re.split(r"[=<>!~ ;\[]", ln, maxsplit=1)[0].strip().lower().replace("_", "-")
-             for ln in shipped_req.read_text().splitlines() if ln and not ln.startswith(("#", " ", "-"))}
+    names = {
+        re.split(r"[=<>!~ ;\[]", ln, maxsplit=1)[0].strip().lower().replace("_", "-")
+        for ln in shipped_req.read_text().splitlines()
+        if ln and not ln.startswith(("#", " ", "-"))
+    }
     found = python_findings_from(proj, d, all_req, True)
     for f in found:
         f.shipped = f.package.lower().replace("_", "-") in names
@@ -306,12 +455,24 @@ def uv_findings(root, d, tmp):
 def requirements_findings(root, req, tmp):
     proj = rel(root, req)
     shipped = not re.search(r"dev|test", req.name, re.IGNORECASE)
-    pinned = Path(tmp) / ("req-%d.txt" % abs(hash(proj)))
+    pinned = Path(tmp) / ("req-%s.txt" % proj_hash(proj))
     exact = pinned_lines(req)
     if exact is not None:
         pinned.write_text("\n".join(exact) + "\n")
     else:
-        run(["uv", "pip", "compile", "--quiet", "--no-header", str(req), "-o", str(pinned)], req.parent)
+        run(
+            [
+                "uv",
+                "pip",
+                "compile",
+                "--quiet",
+                "--no-header",
+                str(req),
+                "-o",
+                str(pinned),
+            ],
+            req.parent,
+        )
     return python_findings_from(proj, req.parent, pinned, shipped)
 
 
@@ -327,7 +488,10 @@ def pinned_lines(req):
         ln = raw.split("#", 1)[0].strip().rstrip("\\").strip()
         if not ln or ln.startswith("--"):
             continue
-        m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?==([^\s;]+)(\s*;.*)?(\s+--hash=\S+)*", ln)
+        m = re.fullmatch(
+            r"([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?==([^\s;]+)(\s*;.*)?(\s+--hash=\S+)*",
+            ln,
+        )
         if not m:
             return None
         out.append("%s==%s" % (m.group(1), m.group(3)))
@@ -336,9 +500,20 @@ def pinned_lines(req):
 
 # ---- go --------------------------------------------------------------------
 
+
 def go_findings(root, d):
     proj = rel(root, d)
-    p = run(["go", "run", "golang.org/x/vuln/cmd/govulncheck@latest", "-format", "json", "./..."], d)
+    p = run(
+        [
+            "go",
+            "run",
+            "golang.org/x/vuln/cmd/govulncheck@latest",
+            "-format",
+            "json",
+            "./...",
+        ],
+        d,
+    )
     osv, reachable = {}, {}
     dec = json.JSONDecoder()
     text, i = p.stdout, 0
@@ -358,30 +533,48 @@ def go_findings(root, d):
         rec = osv.get(vid, {})
         ids = [vid] + list(rec.get("aliases", []))
         frame = (f.get("trace") or [{}])[0]
-        out.append(Finding(proj, "go", frame.get("module", ""), frame.get("version", ""), ids, severity_of(ids),
-                           True, rec.get("summary", ""), f.get("fixed_version", "")))
+        out.append(
+            Finding(
+                proj,
+                "go",
+                frame.get("module", ""),
+                frame.get("version", ""),
+                ids,
+                severity_of(ids),
+                True,
+                rec.get("summary", ""),
+                f.get("fixed_version", ""),
+            )
+        )
     return out
 
 
 # ---- discovery and the ignore file -----------------------------------------
 
+
 def discover(root):
     node, uv, reqs, go = [], [], [], []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(n for n in dirnames if n not in SKIP_DIRS and not n.startswith(".venv"))
+        dirnames[:] = sorted(
+            n for n in dirnames if n not in SKIP_DIRS and not n.startswith(".venv")
+        )
         here = Path(dirpath)
         if "package-lock.json" in filenames:
             node.append(here)
         if "uv.lock" in filenames:
             uv.append(here)
         else:
-            reqs += [here / n for n in sorted(filenames) if re.fullmatch(r"requirements[\w.-]*\.txt", n)]
+            reqs += [
+                here / n
+                for n in sorted(filenames)
+                if re.fullmatch(r"requirements[\w.-]*\.txt", n)
+            ]
         if "go.mod" in filenames:
             go.append(here)
     return node, uv, reqs, go
 
 
-def read_ignores(root, today):
+def read_ignores(root, today, expiring_days=0):
     path = Path(root) / ".vuln-ignore"
     active, problems = {}, []
     if not path.is_file():
@@ -394,29 +587,61 @@ def read_ignores(root, today):
         try:
             expires = datetime.date.fromisoformat(parts[1])
         except (IndexError, ValueError):
-            problems.append(".vuln-ignore:%d: expected '<id> <YYYY-MM-DD> <reason>'" % n)
+            problems.append(
+                ".vuln-ignore:%d: expected '<id> <YYYY-MM-DD> <reason>'" % n
+            )
             continue
         if len(parts) < 3:
             problems.append(".vuln-ignore:%d: a reason is required" % n)
         elif expires < today:
-            problems.append(".vuln-ignore:%d: %s expired on %s and no longer applies" % (n, parts[0], expires))
+            problems.append(
+                ".vuln-ignore:%d: %s expired on %s and no longer applies"
+                % (n, parts[0], expires)
+            )
         else:
             active[parts[0]] = "%s (until %s)" % (parts[2], expires)
+            if expiring_days > 0:
+                remaining = (expires - today).days
+                if remaining <= expiring_days:
+                    problems.append(
+                        ".vuln-ignore:%d: %s expires on %s (in %d day(s))"
+                        % (n, parts[0], expires, remaining)
+                    )
     return active, problems
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Vulnerability gate: blocks on high or critical in shipped dependencies.")
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Vulnerability gate: blocks on high or critical in shipped dependencies."
+    )
     ap.add_argument("--root", default=".")
     ap.add_argument("--all-deps", action="store_true")
-    args = ap.parse_args()
+    ap.add_argument(
+        "--check-expiring-days",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Warn on .vuln-ignore entries expiring within N days (0 disables).",
+    )
+    args = ap.parse_args(argv)
     root = Path(args.root).resolve()
     node, uv, reqs, go = discover(root)
     if not (node or uv or reqs or go):
-        print("check-vulns: no package-lock.json, uv.lock, requirements*.txt or go.mod under %s; nothing to scan" % root)
+        if args.check_expiring_days > 0:
+            _, problems = read_ignores(
+                root, datetime.date.today(), expiring_days=args.check_expiring_days
+            )
+            for p in problems:
+                print("WARN  " + p)
+        print(
+            "check-vulns: no package-lock.json, uv.lock, requirements*.txt or go.mod under %s; nothing to scan"
+            % root
+        )
         return 0
-    print("check-vulns: scanning %d npm, %d uv, %d requirements and %d go project(s) under %s"
-          % (len(node), len(uv), len(reqs), len(go), root))
+    print(
+        "check-vulns: scanning %d npm, %d uv, %d requirements and %d go project(s) under %s"
+        % (len(node), len(uv), len(reqs), len(go), root)
+    )
     findings = []
     try:
         with tempfile.TemporaryDirectory(prefix="check-vulns-") as tmp:
@@ -435,17 +660,26 @@ def main():
         return 2
     unique = {}
     for f in findings:
-        unique.setdefault((f.project, f.ecosystem, f.package, f.version, frozenset(f.ids)), f)
+        unique.setdefault(
+            (f.project, f.ecosystem, f.package, f.version, frozenset(f.ids)), f
+        )
     findings = list(unique.values())
-    ignores, problems = read_ignores(root, datetime.date.today())
+    ignores, problems = read_ignores(
+        root, datetime.date.today(), expiring_days=args.check_expiring_days
+    )
     for f in findings:
         hit = next((i for i in f.ids if i in ignores), None)
         if hit:
             f.ignored = ignores[hit]
     by_package = {}
     for f in findings:
-        by_package.setdefault((f.project, f.ecosystem, f.package, f.version, f.shipped), []).append(f)
-    groups = sorted((Group(v) for v in by_package.values()), key=lambda g: (g.project, RANK.get(g.severity, 2), g.package))
+        by_package.setdefault(
+            (f.project, f.ecosystem, f.package, f.version, f.shipped), []
+        ).append(f)
+    groups = sorted(
+        (Group(v) for v in by_package.values()),
+        key=lambda g: (g.project, RANK.get(g.severity, 2), g.package),
+    )
     blocking = [g for g in groups if g.blocks(args.all_deps)]
     reported = [g for g in groups if g not in blocking]
     for p in problems:
@@ -455,12 +689,21 @@ def main():
     for f in blocking:
         print("BLOCK " + f.line())
     if blocking:
-        print("check-vulns: %d blocking package(s) (high or critical, or unknown severity, in %s). "
-              "Upgrade the package, or record an accepted risk with an expiry in .vuln-ignore."
-              % (len(blocking), "any dependency" if args.all_deps else "shipped dependencies"))
+        print(
+            "check-vulns: %d blocking package(s) (high or critical, or unknown severity, in %s). "
+            "Upgrade the package, or record an accepted risk with an expiry in .vuln-ignore."
+            % (
+                len(blocking),
+                "any dependency" if args.all_deps else "shipped dependencies",
+            )
+        )
         return 1
-    print("check-vulns: nothing blocking (%d package(s) with other findings reported above)" % len(reported) if reported
-          else "check-vulns: no known vulnerabilities")
+    print(
+        "check-vulns: nothing blocking (%d package(s) with other findings reported above)"
+        % len(reported)
+        if reported
+        else "check-vulns: no known vulnerabilities"
+    )
     return 0
 
 

@@ -87,6 +87,11 @@ on:
         required: false
         type: boolean
         default: false
+      strict-lint:
+        description: 'Fail the build audit job when Python ruff lint or format checks fail'
+        required: false
+        type: boolean
+        default: true
     secrets:
       k8s-sync-token:
         description: 'Fine-grained PAT for the GitOps repository; unset skips the sync with a warning'
@@ -97,6 +102,8 @@ permissions:
 
 jobs:
   build:
+    permissions:
+      contents: read
     uses: munhiny/berty-cicd/.github/workflows/build-and-push.yml@main
     with:
       runner-label: ${{ inputs.runner-label || format('arc-runner-{0}', inputs.app) }}
@@ -110,8 +117,11 @@ jobs:
       registry: ${{ inputs.registry || vars.REGISTRY }}
       audit-level: ${{ inputs.audit-level }}
       skip-audit: ${{ inputs.skip-audit }}
+      strict-lint: ${{ inputs.strict-lint }}
 
   vuln:
+    permissions:
+      contents: read
     uses: munhiny/berty-cicd/.github/workflows/vuln-check.yml@main
     with:
       runner-label: ${{ inputs.runner-label || format('arc-runner-{0}', inputs.app) }}
@@ -119,6 +129,8 @@ jobs:
   sync:
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
     uses: munhiny/berty-cicd/.github/workflows/sync-image-sha.yml@main
     with:
       runner-label: ${{ inputs.runner-label || format('arc-runner-{0}', inputs.app) }}

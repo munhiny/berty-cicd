@@ -39,9 +39,15 @@ on:
           a warning annotation instead of failing the run.
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   sync:
     runs-on: ${{ inputs.runner-label }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Check gitops-token is configured
         id: token-check
@@ -57,7 +63,7 @@ jobs:
 
       - name: Checkout GitOps repo
         if: steps.token-check.outputs.configured == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: ${{ inputs.gitops-repo }}
           token: ${{ secrets.gitops-token }}
