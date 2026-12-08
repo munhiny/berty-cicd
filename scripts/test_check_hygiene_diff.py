@@ -113,6 +113,36 @@ class CheckHygieneDiffTests(unittest.TestCase):
             res = _run_hygiene(d, "no-such-ref")
             self.assertEqual(res.returncode, 2)
 
+    def test_allow_vendor_names_permits_vendor_but_still_blocks_plan_ids_and_non_ascii(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as d:
+            _init_repo(d)
+            vendor_word = "Anth" + "ropic"
+            _commit_bytes(d, "src/api.go", f"// calls {vendor_word} API\n".encode())
+            res = _run_hygiene(d, "--allow-vendor-names", "main")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            plan_id = "TASK" + "-42"
+            _commit_bytes(d, "src/plan.go", f"// {plan_id}\n".encode())
+            res_plan = _run_hygiene(d, "--allow-vendor-names", "main")
+            self.assertEqual(res_plan.returncode, 1, res_plan.stdout + res_plan.stderr)
+            self.assertIn("disallowed reference", res_plan.stdout)
+
+    def test_allow_vendor_names_still_blocks_non_ascii(self):
+        with tempfile.TemporaryDirectory() as d:
+            _init_repo(d)
+            _commit_bytes(d, "src/msg.go", b"// hi \xe2\x80\x94 there\n")
+            res = _run_hygiene(d, "--allow-vendor-names", "main")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("non-ASCII", res.stdout)
+
+    def test_unknown_flag_exits_two(self):
+        with tempfile.TemporaryDirectory() as d:
+            _init_repo(d)
+            res = _run_hygiene(d, "--bogus", "main")
+            self.assertEqual(res.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,16 +4,40 @@
 #   2. Disallowed tooling/vendor names and internal plan IDs in checked-in files
 #
 # Usage:
-#   check-hygiene-diff.sh [base-ref]
+#   check-hygiene-diff.sh [--allow-vendor-names] [base-ref]
 #
 # Exit codes:
 #   0 - clean
 #   1 - one or more hygiene violations found
-#   2 - misuse (not a git repo or missing base ref)
+#   2 - misuse (not a git repo, unknown flag, or missing base ref)
 
 set -euo pipefail
 
-BASE_REF="${1:-main}"
+ALLOW_VENDOR_NAMES=false
+BASE_REF="main"
+BASE_SET=false
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --allow-vendor-names)
+      ALLOW_VENDOR_NAMES=true
+      shift
+      ;;
+    --*)
+      echo "check-hygiene-diff: unknown flag '$1'" >&2
+      exit 2
+      ;;
+    *)
+      if [ "$BASE_SET" = true ]; then
+        echo "check-hygiene-diff: unexpected extra argument '$1'" >&2
+        exit 2
+      fi
+      BASE_REF="$1"
+      BASE_SET=true
+      shift
+      ;;
+  esac
+done
 
 if ! git rev-parse --git-dir >/dev/null 2>&1; then
   echo "check-hygiene-diff: not in a git repository" >&2
@@ -63,7 +87,7 @@ while IFS= read -r f; do
 
   # 2. Disallowed vendor / plan-ID references (outside exempt local/plan paths).
   if ! printf '%s\n' "$f" | grep -Eq "$EXEMPT_PATH_RE"; then
-    if grep -nEi "$VENDOR_RE" "$f" > "$TMP"; then
+    if [ "$ALLOW_VENDOR_NAMES" != true ] && grep -nEi "$VENDOR_RE" "$f" > "$TMP"; then
       echo "FAIL disallowed reference in $f:"
       sed 's/^/    /' "$TMP"
       VIOLATIONS=$((VIOLATIONS + 1))
