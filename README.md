@@ -6,7 +6,7 @@ Reusable GitHub Actions workflows for multi-language security auditing, containe
 
 ```
 .github/workflows/     Reusable workflows (called by app repos)
-scripts/               check-vulns.py and check-secrets.sh (run by CI and by the workstation)
+scripts/               check-vulns.py, check-secrets.sh, check-hygiene-diff.sh, weekly-health-report.py
 examples/              Drop-in caller for app repos (app-ci.yml)
 runner/                Self-hosted GitHub Actions runner setup (ARC)
 ```
@@ -15,26 +15,24 @@ runner/                Self-hosted GitHub Actions runner setup (ARC)
 
 Auto-detects project language or specify explicitly. Supports comma-separated values for monorepos (e.g. `go,node`).
 
-| Language | Lint | Format | Tests |
-|----------|------|--------|-------|
-| Node.js | `eslint` (if configured) | - | - |
-| Go | - | - | `go test` |
-| Python (uv) | `ruff check` | `ruff format` | `pytest` |
+| Language | Lint | Format / Typecheck | Tests |
+|----------|------|--------------------|-------|
+| Node.js | `npm run lint` (if configured) | `npm run typecheck` (if configured) | `npm test` (if non-stub) |
+| Go | `go mod verify`, `go vet ./...` | - | `go test ./...`, `go test -race ./...` |
+| Python (uv) | `ruff check .` | `ruff format --check .` | `pytest` |
 
 Vulnerability scanning is not part of this job; `vuln-check.yml` does it.
 
 ### Python pipeline (uv-based)
 
-Reads tool config from `pyproject.toml` (`[tool.ruff]`, `[tool.isort]`, `[tool.pytest]`).
+Reads tool config from `pyproject.toml` (`[tool.ruff]`, `[tool.pytest]`).
 Installs `--group dev` dependencies so all dev tools are available.
 
 Pipeline order:
-1. `uv sync --frozen --group dev`
-2. `ruff check .` - lint
-3. `ruff format --check .` - formatting
-4. `isort --check-only .` - import sorting (if in dev deps)
-5. `pytest` - tests (if in dev deps)
-6. `uv lock --check` - lockfile integrity
+1. `uv sync --frozen --group dev` (falls back to `uv sync --group dev` or `requirements.txt`)
+2. `ruff check .` - lint (blocking when `strict-lint: true`, default)
+3. `ruff format --check .` - formatting (blocking when `strict-lint: true`, default)
+4. `pytest` - tests (fails if `tests/` or `test/` exists and `pytest` is missing)
 
 ## Shared Workflows
 
@@ -53,7 +51,9 @@ Full pipeline: language detection -> lint -> test -> Docker build -> push to reg
 | `context` | no | `.` | Docker build context |
 | `registry` | no | `localhost:5000` | Container registry (use IP for DinD) |
 | `audit-level` | no | `high` | Deprecated, accepted and ignored |
+| `platforms` | no | empty | Comma-separated target platforms (empty = single-arch) |
 | `skip-audit` | no | `false` | Skip the lint and test job |
+| `strict-lint` | no | `true` | Fail audit on Python ruff lint/format errors |
 | `node-working-directory` | no | `.` | Working dir for Node.js (monorepo support) |
 | `go-working-directory` | no | `.` | Working dir for Go, i.e. where `go.mod` lives (multi-image repo support) |
 
@@ -135,7 +135,7 @@ to an app's main deploys the new image without a manual step.
 
 **Behavior notes:**
 
-- The branch name is content-addressed (`<image-name>-<first-12-chars-of-sha>`),
+- The branch name is content-addressed (`k8s/bump-<first-image-name>-<first-12-chars-of-sha>`),
   so re-running the sync for the same commit updates the existing pull
   request instead of opening a duplicate.
 - If the manifest is already pinned to the target SHA, the job exits
@@ -169,6 +169,49 @@ jobs:
     secrets:
       gitops-token: ${{ secrets.K8S_SYNC_TOKEN }}
 ```
+
+### `code-health.yml`
+
+Pull-request blocking code health gate. Runs pinned `scripts/check-secrets.sh`,
+shared `scripts/check-hygiene-diff.sh` (plain ASCII and no disallowed internal
+references), `shellcheck -S warning` on tracked `*.sh` files, `hadolint` on
+tracked `*Dockerfile*` files (when `hadolint` or `docker` is available), and
+language checks (Python: `ruff`, McCabe complexity `max-cc`, `mypy` if
+configured, `vulture` with optional `.github/dead-code-baseline.txt`; Go:
+`gofmt -l`, `go vet`, `go test -race`; Node: `npm run lint`, `tsc --noEmit`,
+`npm test`).
+
+**Inputs:**
+
+| Input | Required | Default | Description |
+|-------|----------|---------|-------------|
+| `runner-label` | yes | - | Self-hosted runner label (ARC scale set name) |
+| `language` | no | `auto` | `python`, `go`, `node`, or comma-separated |
+| `secrets-profile` | no | `code` | `code` or `network` profile for `check-secrets.sh` |
+| `dead-code` | no | `true` | Run `vulture` dead-code check on Python repos |
+| `max-cc` | no | `15` | Max Python McCabe cyclomatic complexity (`0` disables) |
+| `cicd-ref` | no | `main` | Ref of `munhiny/berty-cicd` to fetch shared scripts from |
+
+### `weekly-health.yml`
+
+Scheduled weekly repository health audit. Runs `scripts/weekly-health-report.py`
+to scan for files > 800 LOC, Python functions with AST CC > 15, `.vuln-ignore`
+entries expired or expiring within 14 days, remaining entries in
+`.github/dead-code-baseline.txt`, floating Docker `:latest` tags, unpinned
+GitHub Action tags (`@v4`/`@v5`), and workflow jobs missing `timeout-minutes`.
+Writes a Markdown summary to `$GITHUB_STEP_SUMMARY` and optionally maintains a
+single rolling `[weekly-health]` issue when `open-issue: true`.
+
+**Inputs:**
+
+| Input | Required | Default | Description |
+|-------|----------|---------|-------------|
+| `runner-label` | yes | - | Self-hosted runner label (ARC scale set name) |
+| `cicd-ref` | no | `main` | Ref of `munhiny/berty-cicd` to fetch the script from |
+| `max-loc` | no | `800` | Large-file line count threshold |
+| `max-cc` | no | `15` | Python cyclomatic complexity threshold |
+| `expiring-days` | no | `14` | `.vuln-ignore` expiry warning window in days |
+| `open-issue` | no | `false` | Open/update a rolling `[weekly-health]` issue on findings |
 
 ## Usage
 
@@ -206,7 +249,7 @@ jobs:
 | `registry` | no | `vars.REGISTRY` | Registry the build pushes to |
 | `registry-host` | no | `registry.local:5000` | Registry host as written in the manifest |
 | `gitops-repo` | no | `munhiny/berty-k8s` | GitOps repository for the bump pull request |
-| `audit-level`, `skip-audit` | no | `high`, `false` | Passed through to build-and-push.yml |
+| `audit-level`, `skip-audit`, `strict-lint` | no | `high`, `false`, `true` | Passed through to build-and-push.yml |
 
 **Secrets:** `k8s-sync-token` (optional) is passed to sync-image-sha.yml as
 `gitops-token`; unset, the sync is skipped with a warning. The wrapper does
@@ -216,14 +259,24 @@ the sections above). `examples/app-ci.yml` is the caller to copy.
 
 ## Scripts
 
-- `scripts/check-vulns.py`: the vulnerability gate (see `vuln-check.yml`).
+- `scripts/check-vulns.py [--root DIR] [--all-deps] [--check-expiring-days N]`:
+  the vulnerability gate (see `vuln-check.yml`). `--check-expiring-days N`
+  warns on `.vuln-ignore` entries expiring within `N` days without failing a
+  clean run (`0` = off).
 - `scripts/check-secrets.sh [--profile code|network] <base-ref>`: scans files
   changed since `<base-ref>` for secret assignments and private key blocks
   (the `network` profile adds MAC addresses and `psk=`). Exit 0 clean, 1
   violations, 2 misuse. Run by CI and from the workstation.
+- `scripts/check-hygiene-diff.sh <base-ref>`: checks changed text files since
+  `<base-ref>` for non-ASCII bytes and disallowed internal references.
+- `scripts/weekly-health-report.py`: stdlib Python audit used by
+  `weekly-health.yml`.
 
-This repository's own CI (`.github/workflows/ci.yml`) runs the offline tests
-of `check-vulns.py` and shellchecks `scripts/*.sh`.
+This repository's own CI (`.github/workflows/ci.yml`) runs `ruff check`,
+`ruff format --check`, `vulture`, offline unit tests for `check-vulns.py`,
+`check-secrets.sh`, `check-hygiene-diff.sh`, and `weekly-health-report.py`,
+`shellcheck -S warning scripts/*.sh`, and the secrets/hygiene diff gates.
+`.github/workflows/weekly.yml` runs the weekly health audit on Monday 06:00 AEST.
 
 ## Self-hosted Runner
 

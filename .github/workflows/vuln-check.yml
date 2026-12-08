@@ -42,24 +42,27 @@ permissions:
 jobs:
   vuln-check:
     runs-on: ${{ inputs.runner-label }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Fetch the shared check
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: munhiny/berty-cicd
           ref: ${{ inputs.cicd-ref }}
           path: .berty-cicd
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: hashFiles('**/package-lock.json') != ''
         with:
           node-version: '22'
 
-      - uses: astral-sh/setup-uv@v4
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: hashFiles('**/go.mod') != ''
         with:
           go-version: stable

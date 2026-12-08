@@ -9,20 +9,55 @@ permissions:
   contents: read
 
 jobs:
-  check-vulns-tests:
+  python-tests-and-lint:
     runs-on: arc-runner-berty-cicd
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      - name: Ruff lint
+        run: uv tool run ruff@0.13.0 check scripts/
+      - name: Ruff format check
+        run: uv tool run ruff@0.13.0 format --check scripts/
+      - name: Vulture dead-code check
+        run: uvx vulture scripts/ --min-confidence 80
       - name: check-vulns offline tests
         run: uv run --no-project --python 3.12 scripts/test_check_vulns.py
+      - name: check-secrets offline tests
+        run: uv run --no-project --python 3.12 scripts/test_check_secrets.py
+      - name: check-hygiene-diff offline tests
+        run: uv run --no-project --python 3.12 scripts/test_check_hygiene_diff.py
+      - name: weekly-health-report offline tests
+        run: uv run --no-project --python 3.12 scripts/test_weekly_health_report.py
 
-  shellcheck:
+  shellcheck-and-hygiene:
     runs-on: arc-runner-berty-cicd
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-      - name: shellcheck
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+      - name: ShellCheck
         # The runner has Docker (sidecar) and no shellcheck of its own.
         run: |
           docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck-alpine:v0.10.0 \
-            shellcheck scripts/*.sh
+            shellcheck -S warning scripts/*.sh
+      - name: Secrets and diff hygiene gates
+        env:
+          PR_BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PR_BASE_REF" ]; then
+            git fetch --no-tags origin "$PR_BASE_REF"
+            BASE_REF="origin/${PR_BASE_REF}"
+          elif git rev-parse --verify origin/main >/dev/null 2>&1 && [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            BASE_REF="origin/main"
+          else
+            BASE_REF="HEAD~1"
+          fi
+          bash scripts/check-secrets.sh --profile code "$BASE_REF"
+          bash scripts/check-hygiene-diff.sh "$BASE_REF"
