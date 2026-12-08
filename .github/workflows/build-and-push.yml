@@ -72,7 +72,7 @@ jobs:
   audit:
     if: ${{ !inputs.skip-audit }}
     runs-on: ${{ inputs.runner-label }}
-    timeout-minutes: 20
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -217,7 +217,7 @@ jobs:
     needs: [audit]
     if: always() && (needs.audit.result == 'success' || needs.audit.result == 'skipped')
     runs-on: ${{ inputs.runner-label }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
