@@ -45,6 +45,26 @@ on:
         required: false
         type: string
         default: main
+      allow-vendor-names:
+        description: 'Allow vendor names in diff hygiene (still blocks plan IDs and non-ASCII)'
+        required: false
+        type: boolean
+        default: false
+      python-working-directory:
+        description: 'Directory containing Python project files (default: repo root)'
+        required: false
+        type: string
+        default: '.'
+      go-working-directory:
+        description: 'Directory containing go.mod (default: repo root)'
+        required: false
+        type: string
+        default: '.'
+      node-working-directory:
+        description: 'Directory containing package.json (default: repo root)'
+        required: false
+        type: string
+        default: '.'
 
 permissions:
   contents: read
@@ -102,9 +122,14 @@ jobs:
       - name: Diff hygiene check
         env:
           BASE_REF: ${{ steps.base.outputs.ref }}
+          ALLOW_VENDOR_NAMES: ${{ inputs.allow-vendor-names }}
         run: |
           set -euo pipefail
-          bash .berty-cicd/scripts/check-hygiene-diff.sh "$BASE_REF"
+          HYGIENE_ARGS=()
+          if [ "$ALLOW_VENDOR_NAMES" = "true" ]; then
+            HYGIENE_ARGS+=(--allow-vendor-names)
+          fi
+          bash .berty-cicd/scripts/check-hygiene-diff.sh "${HYGIENE_ARGS[@]}" "$BASE_REF"
 
       - name: ShellCheck on tracked shell scripts
         run: |
@@ -147,18 +172,21 @@ jobs:
         id: detect
         env:
           REQ_LANGS: ${{ inputs.language }}
+          PY_DIR: ${{ inputs.python-working-directory }}
+          GO_DIR: ${{ inputs.go-working-directory }}
+          NODE_DIR: ${{ inputs.node-working-directory }}
         run: |
           set -euo pipefail
           LANGS="$REQ_LANGS"
           if [ "$LANGS" = "auto" ]; then
             LANGS=""
-            if [ -f pyproject.toml ] || [ -f uv.lock ] || [ -f requirements.txt ] || [ -n "$(git ls-files '*.py' | head -n 1)" ]; then
+            if [ -f "${PY_DIR}/pyproject.toml" ] || [ -f "${PY_DIR}/uv.lock" ] || [ -f "${PY_DIR}/requirements.txt" ] || [ -n "$(git ls-files '*.py' | head -n 1)" ]; then
               LANGS="${LANGS},python"
             fi
-            if [ -f go.mod ]; then
+            if [ -f "${GO_DIR}/go.mod" ]; then
               LANGS="${LANGS},go"
             fi
-            if [ -f package.json ]; then
+            if [ -f "${NODE_DIR}/package.json" ]; then
               LANGS="${LANGS},node"
             fi
             LANGS="${LANGS#,}"
@@ -173,6 +201,7 @@ jobs:
 
       - name: Python - sync dependencies
         if: contains(steps.detect.outputs.langs, 'python')
+        working-directory: ${{ inputs.python-working-directory }}
         run: |
           set -euo pipefail
           if [ -f uv.lock ]; then
@@ -183,6 +212,7 @@ jobs:
 
       - name: Python - ruff lint, format, and complexity
         if: contains(steps.detect.outputs.langs, 'python')
+        working-directory: ${{ inputs.python-working-directory }}
         env:
           MAX_CC: ${{ inputs.max-cc }}
         run: |
@@ -201,6 +231,7 @@ jobs:
 
       - name: Python - mypy (if configured)
         if: contains(steps.detect.outputs.langs, 'python')
+        working-directory: ${{ inputs.python-working-directory }}
         run: |
           set -euo pipefail
           HAS_MYPY=false
@@ -221,6 +252,7 @@ jobs:
 
       - name: Python - vulture dead-code check
         if: contains(steps.detect.outputs.langs, 'python') && inputs.dead-code
+        working-directory: ${{ inputs.python-working-directory }}
         run: |
           set -euo pipefail
           VULTURE_OUT=$(mktemp)
@@ -239,20 +271,26 @@ jobs:
             cat "$VULTURE_OUT"
             exit "$RC"
           fi
+          BASELINE_FILE=""
           if [ -f .github/dead-code-baseline.txt ]; then
+            BASELINE_FILE=.github/dead-code-baseline.txt
+          elif [ -f "${GITHUB_WORKSPACE}/.github/dead-code-baseline.txt" ]; then
+            BASELINE_FILE="${GITHUB_WORKSPACE}/.github/dead-code-baseline.txt"
+          fi
+          if [ -n "$BASELINE_FILE" ]; then
             BASELINE_PATTERNS=$(mktemp)
             trap 'rm -f "$VULTURE_OUT" "$BASELINE_PATTERNS"' EXIT
-            grep -vE '^\s*(#|$)' .github/dead-code-baseline.txt > "$BASELINE_PATTERNS" || true
+            grep -vE '^\s*(#|$)' "$BASELINE_FILE" > "$BASELINE_PATTERNS" || true
             if [ -s "$BASELINE_PATTERNS" ]; then
               NEW_FINDINGS=$(grep -vxFf "$BASELINE_PATTERNS" "$VULTURE_OUT" || true)
             else
               NEW_FINDINGS=$(cat "$VULTURE_OUT")
             fi
             if [ -z "$NEW_FINDINGS" ]; then
-              echo "vulture: all findings covered by .github/dead-code-baseline.txt"
+              echo "vulture: all findings covered by ${BASELINE_FILE}"
               exit 0
             fi
-            echo "vulture: new dead-code findings not in .github/dead-code-baseline.txt:"
+            echo "vulture: new dead-code findings not in ${BASELINE_FILE}:"
             printf '%s\n' "$NEW_FINDINGS"
             exit 1
           fi
@@ -264,10 +302,11 @@ jobs:
         if: contains(steps.detect.outputs.langs, 'go')
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: go.mod
+          go-version-file: ${{ inputs.go-working-directory }}/go.mod
 
       - name: Go - gofmt, go vet, go test -race
         if: contains(steps.detect.outputs.langs, 'go')
+        working-directory: ${{ inputs.go-working-directory }}
         run: |
           set -euo pipefail
           UNFORMATTED=$(gofmt -l .)
@@ -277,7 +316,11 @@ jobs:
             exit 1
           fi
           go vet ./...
-          go test -race ./...
+          if command -v gcc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; then
+            CGO_ENABLED=1 go test -race ./...
+          else
+            go test ./...
+          fi
 
       # --- Node.js ---
       - name: Node - setup
@@ -288,6 +331,7 @@ jobs:
 
       - name: Node - install, lint, typecheck, test
         if: contains(steps.detect.outputs.langs, 'node')
+        working-directory: ${{ inputs.node-working-directory }}
         run: |
           set -euo pipefail
           npm ci --ignore-scripts
