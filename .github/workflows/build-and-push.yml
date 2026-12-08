@@ -152,7 +152,9 @@ jobs:
         run: |
           # Build frontend first if it exists (needed for go:embed); use subshell to preserve cwd.
           if [ -f "${{ inputs.node-working-directory }}/package.json" ] && [ "${{ inputs.node-working-directory }}" != "." ]; then
-            (cd "${{ inputs.node-working-directory }}" && npm ci && npm run build)
+            if node -e 'const s = require(process.argv[1]).scripts || {}; process.exit(s.build ? 0 : 1)' "${{ inputs.node-working-directory }}/package.json"; then
+              (cd "${{ inputs.node-working-directory }}" && npm ci --ignore-scripts && npm run build)
+            fi
           fi
           go vet ./...
           go test ./...
