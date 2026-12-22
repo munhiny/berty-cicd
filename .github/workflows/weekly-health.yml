@@ -21,11 +21,6 @@ on:
         description: 'Self-hosted runner label (must match ARC scale set name)'
         required: true
         type: string
-      cicd-ref:
-        description: 'Ref of munhiny/berty-cicd to fetch weekly-health-report.py from'
-        required: false
-        type: string
-        default: main
       max-loc:
         description: 'Line-count threshold for large file warnings'
         required: false
@@ -64,9 +59,25 @@ jobs:
       - name: Fetch shared report script
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          repository: munhiny/berty-cicd
-          ref: ${{ inputs.cicd-ref }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .berty-cicd
+
+      - name: Verify shared scripts commit
+        env:
+          EXPECTED_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EXPECTED_SHA" ]; then
+            echo "::error::job.workflow_sha is empty; refusing to run unpinned berty-cicd scripts"
+            exit 1
+          fi
+          ACTUAL_SHA="$(git -C .berty-cicd rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::.berty-cicd HEAD ($ACTUAL_SHA) does not match job.workflow_sha ($EXPECTED_SHA)"
+            exit 1
+          fi
+          echo "berty-cicd scripts verified at $ACTUAL_SHA"
 
       - name: Install uv
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0

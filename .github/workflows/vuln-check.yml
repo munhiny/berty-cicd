@@ -14,7 +14,7 @@ name: Vulnerability check
 #
 # Caller:
 #   vuln-check:
-#     uses: munhiny/berty-cicd/.github/workflows/vuln-check.yml@main
+#     uses: munhiny/berty-cicd/.github/workflows/vuln-check.yml@v1
 #     with:
 #       runner-label: arc-runner-<app>
 
@@ -30,11 +30,6 @@ on:
         required: false
         type: boolean
         default: false
-      cicd-ref:
-        description: 'Ref of this repository to take the script from; main except when testing a change to it'
-        required: false
-        type: string
-        default: main
 
 permissions:
   contents: read
@@ -51,9 +46,25 @@ jobs:
       - name: Fetch the shared check
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          repository: munhiny/berty-cicd
-          ref: ${{ inputs.cicd-ref }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .berty-cicd
+
+      - name: Verify shared scripts commit
+        env:
+          EXPECTED_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EXPECTED_SHA" ]; then
+            echo "::error::job.workflow_sha is empty; refusing to run unpinned berty-cicd scripts"
+            exit 1
+          fi
+          ACTUAL_SHA="$(git -C .berty-cicd rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::.berty-cicd HEAD ($ACTUAL_SHA) does not match job.workflow_sha ($EXPECTED_SHA)"
+            exit 1
+          fi
+          echo "berty-cicd scripts verified at $ACTUAL_SHA"
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: hashFiles('**/package-lock.json') != ''

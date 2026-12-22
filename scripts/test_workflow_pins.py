@@ -128,5 +128,104 @@ class TestBuildAndPushSkipBuild(unittest.TestCase):
         self.assertTrue(check_build_and_push_skip_build(no_gate))
 
 
+SELF_CHECKOUT_STEP_RE = re.compile(
+    r"(?ms)^      - name:[^\n]*\n        uses: actions/checkout@[^\n]+\n        with:\n((?:          [^\n]*\n)+)"
+)
+FLOATING_RAW_URL_RE = re.compile(
+    r"(?:raw\.githubusercontent\.com/munhiny/berty-cicd/main|github\.com/munhiny/berty-cicd/(?:raw|blob)/main)"
+)
+
+
+def check_self_checkout_pins(text: str) -> list[str]:
+    """Verify workflows that check out berty-cicd use job.workflow_repository + job.workflow_sha and verify HEAD."""
+    errors: list[str] = []
+    if re.search(r"(?m)^\s+cicd-ref:\s*$", text):
+        errors.append("unused cicd-ref input must be removed; use job.workflow_sha")
+    if "inputs.cicd-ref" in text:
+        errors.append("must not reference inputs.cicd-ref; use job.workflow_sha")
+    if FLOATING_RAW_URL_RE.search(text):
+        errors.append("must not download berty-cicd files from floating main URL")
+
+    has_self_checkout = False
+    for match in SELF_CHECKOUT_STEP_RE.finditer(text):
+        with_block = match.group(1)
+        is_self = (
+            "munhiny/berty-cicd" in with_block
+            or "job.workflow_repository" in with_block
+            or re.search(r"(?m)^\s+path:\s*\.berty-cicd\s*$", with_block) is not None
+        )
+        if not is_self:
+            continue
+        has_self_checkout = True
+        repo_match = re.search(r"(?m)^\s+repository:\s*(.+?)\s*$", with_block)
+        ref_match = re.search(r"(?m)^\s+ref:\s*(.+?)\s*$", with_block)
+        if not repo_match or repo_match.group(1) != "${{ job.workflow_repository }}":
+            errors.append(
+                f"self-checkout must set repository: ${{{{ job.workflow_repository }}}}, got: {repo_match.group(1) if repo_match else None!r}"
+            )
+        if not ref_match or ref_match.group(1) != "${{ job.workflow_sha }}":
+            errors.append(
+                f"self-checkout must set ref: ${{{{ job.workflow_sha }}}}, got: {ref_match.group(1) if ref_match else None!r}"
+            )
+
+    if has_self_checkout:
+        if "git -C .berty-cicd rev-parse HEAD" not in text:
+            errors.append(
+                "self-checkout must be followed by a step checking git -C .berty-cicd rev-parse HEAD against job.workflow_sha"
+            )
+        if not re.search(r"EXPECTED_SHA:\s*\$\{\{\s*job\.workflow_sha\s*\}\}", text):
+            errors.append(
+                "self-checkout verification step must bind EXPECTED_SHA to ${{ job.workflow_sha }}"
+            )
+    return errors
+
+
+class TestSelfCheckoutPins(unittest.TestCase):
+    def test_all_workflows_pin_self_checkouts_to_job_workflow_sha(self) -> None:
+        wf_files = sorted([*WORKFLOWS_DIR.glob("*.yml"), *WORKFLOWS_DIR.glob("*.yaml")])
+        self.assertTrue(wf_files, "no workflow files found")
+        failures: list[str] = []
+        for wf in wf_files:
+            for err in check_self_checkout_pins(wf.read_text(encoding="utf-8")):
+                failures.append(f"{wf.name}: {err}")
+        self.assertEqual(failures, [], f"self-checkout pin errors: {failures}")
+
+    def test_validator_catches_self_checkout_mutations(self) -> None:
+        wf = (WORKFLOWS_DIR / "vuln-check.yml").read_text(encoding="utf-8")
+        self.assertEqual(check_self_checkout_pins(wf), [])
+
+        bad_ref = wf.replace("ref: ${{ job.workflow_sha }}", "ref: main")
+        self.assertNotEqual(bad_ref, wf)
+        self.assertTrue(check_self_checkout_pins(bad_ref))
+
+        missing_ref = wf.replace("          ref: ${{ job.workflow_sha }}\n", "")
+        self.assertNotEqual(missing_ref, wf)
+        self.assertTrue(check_self_checkout_pins(missing_ref))
+
+        hardcoded_repo = wf.replace(
+            "repository: ${{ job.workflow_repository }}",
+            "repository: munhiny/berty-cicd",
+        )
+        self.assertNotEqual(hardcoded_repo, wf)
+        self.assertTrue(check_self_checkout_pins(hardcoded_repo))
+
+        no_verify = wf.replace("git -C .berty-cicd rev-parse HEAD", "echo ok")
+        self.assertNotEqual(no_verify, wf)
+        self.assertTrue(check_self_checkout_pins(no_verify))
+
+        with_cicd_ref = wf.replace(
+            "      all-deps:",
+            "      cicd-ref:\n        default: main\n      all-deps:",
+        )
+        self.assertNotEqual(with_cicd_ref, wf)
+        self.assertTrue(check_self_checkout_pins(with_cicd_ref))
+
+        with_raw_url = (
+            wf
+            + "\n# https://raw.githubusercontent.com/munhiny/berty-cicd/main/scripts/check-vulns.py\n"
+        )
+        self.assertTrue(check_self_checkout_pins(with_raw_url))
+
+
 if __name__ == "__main__":
     unittest.main()
