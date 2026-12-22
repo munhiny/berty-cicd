@@ -31,6 +31,8 @@ jobs:
         run: uv run --no-project --python 3.12 scripts/test_check_hygiene_diff.py
       - name: weekly-health-report offline tests
         run: uv run --no-project --python 3.12 scripts/test_weekly_health_report.py
+      - name: workflow-pins offline tests
+        run: uv run --no-project --python 3.12 scripts/test_workflow_pins.py
 
   shellcheck-and-hygiene:
     runs-on: arc-runner-berty-cicd
