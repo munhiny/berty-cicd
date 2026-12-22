@@ -67,6 +67,9 @@ jobs:
           fi
           echo "berty-cicd scripts verified at $ACTUAL_SHA (from job.workflow_sha $EXPECTED_SHA)"
 
+      - name: Check berty-cicd workflow pins
+        run: python3 .berty-cicd/scripts/check-workflow-pins.py
+
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: hashFiles('**/package-lock.json') != ''
         with:
