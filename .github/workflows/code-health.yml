@@ -142,7 +142,7 @@ jobs:
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -S warning "${SH_FILES[@]}"
           elif command -v docker >/dev/null 2>&1; then
-            docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck-alpine:v0.10.0 \
+            docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck-alpine:v0.10.0@sha256:5921d946dac740cbeec2fb1c898747b6105e585130cc7f0602eec9a10f7ddb63 \
               shellcheck -S warning "${SH_FILES[@]}"
           else
             echo "::error::tracked *.sh files exist but neither shellcheck nor docker is available" >&2
@@ -162,7 +162,7 @@ jobs:
           elif command -v docker >/dev/null 2>&1; then
             for df in "${DOCKERFILES[@]}"; do
               echo "Linting $df"
-              docker run --rm -i hadolint/hadolint:v2.12.0-alpine < "$df"
+              docker run --rm -i hadolint/hadolint:v2.12.0-alpine@sha256:3c206a451cec6d486367e758645269fd7d696c5ccb6ff59d8b03b0e45268a199 < "$df"
             done
           else
             echo "::notice::hadolint and docker are not available; skipping Dockerfile lint"
@@ -198,6 +198,8 @@ jobs:
       - name: Python - install uv
         if: contains(steps.detect.outputs.langs, 'python')
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: "0.14.0"
 
       - name: Python - sync dependencies
         if: contains(steps.detect.outputs.langs, 'python')
@@ -247,7 +249,7 @@ jobs:
           if uv run mypy --version >/dev/null 2>&1; then
             uv run mypy .
           else
-            uvx mypy .
+            uvx mypy==2.5.0 .
           fi
 
       - name: Python - vulture dead-code check
@@ -258,7 +260,7 @@ jobs:
           VULTURE_OUT=$(mktemp)
           trap 'rm -f "$VULTURE_OUT"' EXIT
           set +e
-          uvx vulture . --min-confidence 80 \
+          uvx vulture==2.16 . --min-confidence 80 \
             --exclude '.git,.venv,venv,node_modules,dist,build,.berty-cicd,__pycache__' \
             > "$VULTURE_OUT"
           RC=$?
@@ -327,7 +329,7 @@ jobs:
         if: contains(steps.detect.outputs.langs, 'node')
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '22'
+          node-version: "22.24.0"
 
       - name: Node - install, lint, typecheck, test
         if: contains(steps.detect.outputs.langs, 'node')
@@ -339,7 +341,7 @@ jobs:
             npm run lint
           fi
           if [ -f tsconfig.json ]; then
-            npx tsc --noEmit
+            npx --no-install tsc --noEmit
           fi
           if node -e 'const s = (require("./package.json").scripts || {}).test || ""; process.exit(s && !/no test specified/i.test(s) ? 0 : 1)'; then
             CI=true npm test

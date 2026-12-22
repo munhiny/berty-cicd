@@ -379,7 +379,7 @@ def pip_audit(req_file, cwd):
     p = run(
         [
             "uvx",
-            "pip-audit",
+            "pip-audit==2.10.1",
             "-r",
             str(req_file),
             "--no-deps",
@@ -507,7 +507,7 @@ def go_findings(root, d):
         [
             "go",
             "run",
-            "golang.org/x/vuln/cmd/govulncheck@latest",
+            "golang.org/x/vuln/cmd/govulncheck@v1.11.0",
             "-format",
             "json",
             "./...",

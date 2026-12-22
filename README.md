@@ -257,6 +257,14 @@ not fit a repository with its own test jobs gating the build, or one that
 builds several images; those keep calling the three workflows directly (see
 the sections above). `examples/app-ci.yml` is the caller to copy.
 
+**Nested local references:** `app-ci.yml` references `./.github/workflows/build-and-push.yml`,
+`./.github/workflows/vuln-check.yml`, and `./.github/workflows/sync-image-sha.yml` locally.
+When another repository calls `app-ci.yml@<ref>`, GitHub Actions resolves those local
+nested references to `berty-cicd` at the exact same `<ref>` commit (verified by
+`munhiny/berty-api` run `51090191501`, where `referenced_workflows` showed all three
+nested workflows resolved from `berty-cicd@3723472a`). The `v1` release step relies on
+this so a caller run against a candidate commit tests that commit's nested workflows too.
+
 ## Scripts
 
 - `scripts/check-vulns.py [--root DIR] [--all-deps] [--check-expiring-days N]`:
