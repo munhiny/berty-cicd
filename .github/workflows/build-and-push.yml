@@ -49,6 +49,11 @@ on:
         required: false
         type: boolean
         default: false
+      skip-build:
+        description: 'Skip the container image build and push job (run audit only)'
+        required: false
+        type: boolean
+        default: false
       node-working-directory:
         description: 'Working directory for Node.js (e.g. web/ for monorepos)'
         required: false
@@ -217,7 +222,7 @@ jobs:
 
   build:
     needs: [audit]
-    if: always() && (needs.audit.result == 'success' || needs.audit.result == 'skipped')
+    if: ${{ !inputs.skip-build && always() && (needs.audit.result == 'success' || needs.audit.result == 'skipped') }}
     runs-on: ${{ inputs.runner-label }}
     timeout-minutes: 45
     permissions:
