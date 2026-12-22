@@ -287,7 +287,6 @@ jobs:
         if: inputs.platforms == ''
         run: |
           docker build \
-            -t ${{ inputs.registry }}/${{ inputs.image-name }}:latest \
             -t ${{ inputs.registry }}/${{ inputs.image-name }}:${{ github.sha }} \
             -f ${{ inputs.dockerfile }} \
             ${{ inputs.context }}
@@ -310,9 +309,18 @@ jobs:
 
       - name: Push image
         if: inputs.platforms == ''
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          IMAGE_BASE: ${{ inputs.registry }}/${{ inputs.image-name }}
+          IMAGE_SHA: ${{ github.sha }}
         run: |
-          docker push ${{ inputs.registry }}/${{ inputs.image-name }}:latest
-          docker push ${{ inputs.registry }}/${{ inputs.image-name }}:${{ github.sha }}
+          set -euo pipefail
+          docker push "${IMAGE_BASE}:${IMAGE_SHA}"
+          if [ "$EVENT_NAME" = "push" ] && [ "$GIT_REF" = "refs/heads/main" ]; then
+            docker tag "${IMAGE_BASE}:${IMAGE_SHA}" "${IMAGE_BASE}:latest"
+            docker push "${IMAGE_BASE}:latest"
+          fi
 
       # NOTE: no QEMU setup. The Talos runner kernel has no binfmt_misc,
       # so emulation cannot register ("no such device"). Multi-arch
@@ -354,20 +362,39 @@ jobs:
 
       - name: Build and push image (multi-arch)
         if: inputs.platforms != ''
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          IMAGE_BASE: ${{ inputs.registry }}/${{ inputs.image-name }}
+          IMAGE_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
+          TAG_ARGS=(-t "${IMAGE_BASE}:${IMAGE_SHA}")
+          if [ "$EVENT_NAME" = "push" ] && [ "$GIT_REF" = "refs/heads/main" ]; then
+            TAG_ARGS+=(-t "${IMAGE_BASE}:latest")
+          fi
           docker buildx build \
             --platform ${{ inputs.platforms }} \
-            -t ${{ inputs.registry }}/${{ inputs.image-name }}:latest \
-            -t ${{ inputs.registry }}/${{ inputs.image-name }}:${{ github.sha }} \
+            "${TAG_ARGS[@]}" \
             -f ${{ inputs.dockerfile }} \
             --push \
             ${{ inputs.context }}
 
       - name: Summary
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          IMAGE_BASE: ${{ inputs.registry }}/${{ inputs.image-name }}
+          IMAGE_SHA: ${{ github.sha }}
         run: |
-          echo "### Build Summary" >> $GITHUB_STEP_SUMMARY
-          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
-          echo "|-------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Image | \`${{ inputs.registry }}/${{ inputs.image-name }}:latest\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| SHA | \`${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Audit | ${{ needs.audit.result }} |" >> $GITHUB_STEP_SUMMARY
+          if [ "$EVENT_NAME" = "push" ] && [ "$GIT_REF" = "refs/heads/main" ]; then
+            IMAGE_DISPLAY="${IMAGE_BASE}:${IMAGE_SHA} (+ :latest)"
+          else
+            IMAGE_DISPLAY="${IMAGE_BASE}:${IMAGE_SHA}"
+          fi
+          echo "### Build Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Image | \`${IMAGE_DISPLAY}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| SHA | \`${IMAGE_SHA}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Audit | ${{ needs.audit.result }} |" >> "$GITHUB_STEP_SUMMARY"
