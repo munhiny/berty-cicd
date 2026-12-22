@@ -142,7 +142,70 @@ jobs:
             )
             proc = run_check(root)
             self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
-            self.assertIn("2 berty-cicd reference(s)", proc.stdout)
+            self.assertIn("3 berty-cicd reference(s)", proc.stdout)
+
+    def test_rejects_unpinned_raw_and_blob_urls(self) -> None:
+        cases = [
+            (
+                "raw_main",
+                "jobs:\n  c:\n    steps:\n      - run: curl https://raw.githubusercontent.com/munhiny/berty-cicd/main/scripts/x.sh\n",
+            ),
+            (
+                "raw_branch",
+                "jobs:\n  c:\n    steps:\n      - run: curl https://raw.githubusercontent.com/munhiny/berty-cicd/feat/foo/scripts/x.sh\n",
+            ),
+            (
+                "raw_short_sha",
+                "jobs:\n  c:\n    steps:\n      - run: curl https://raw.githubusercontent.com/munhiny/berty-cicd/deadbeef/scripts/x.sh\n",
+            ),
+            (
+                "raw_mixed_case_main",
+                "jobs:\n  c:\n    steps:\n      - run: curl https://raw.githubusercontent.com/Munhiny/Berty-CICD/main/scripts/x.sh\n",
+            ),
+            (
+                "github_raw_main",
+                "jobs:\n  c:\n    steps:\n      - run: curl https://github.com/munhiny/berty-cicd/raw/main/scripts/x.sh\n",
+            ),
+            (
+                "github_blob_branch",
+                'jobs:\n  c:\n    steps:\n      - run: echo "https://github.com/munhiny/berty-cicd/blob/dev/scripts/x.sh"\n',
+            ),
+        ]
+        for label, content in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    wf_dir = root / ".github" / "workflows"
+                    wf_dir.mkdir(parents=True)
+                    (wf_dir / "ci.yml").write_text(content, encoding="utf-8")
+                    proc = run_check(root)
+                    self.assertEqual(
+                        proc.returncode,
+                        1,
+                        f"expected exit 1 for {label}, got {proc.returncode}, stdout={proc.stdout}, stderr={proc.stderr}",
+                    )
+
+    def test_accepts_pinned_raw_and_blob_urls(self) -> None:
+        sha = "c" * 40
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                f"""jobs:
+  c:
+    steps:
+      - run: |
+          SRC="https://raw.githubusercontent.com/munhiny/berty-cicd/v1/scripts/check-secrets.sh"
+          ALT="https://raw.githubusercontent.com/munhiny/berty-cicd/{sha}/scripts/check-secrets.sh"
+          RAW="https://github.com/munhiny/berty-cicd/raw/v2/scripts/check-secrets.sh"
+          BLOB="https://github.com/munhiny/berty-cicd/blob/{sha}/scripts/check-secrets.sh"
+""",
+                encoding="utf-8",
+            )
+            proc = run_check(root)
+            self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
+            self.assertIn("4 berty-cicd reference(s)", proc.stdout)
 
     def test_missing_workflows_dir_passes_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:

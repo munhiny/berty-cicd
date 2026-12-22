@@ -20,9 +20,17 @@ import sys
 from pathlib import Path
 
 COMMENT_RE = re.compile(r"(?:^|\s)#.*$")
-REPO_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?i:munhiny/berty-cicd)[^\s\"',}\]]*")
+ANY_REF_RE = re.compile(
+    r"(?i)(?:https?://[^\s\"',}\]]*?/)?munhiny/berty-cicd[^\s\"',}\]]*"
+)
 PINNED_TOKEN_RE = re.compile(
     r"^(?i:munhiny/berty-cicd)/[^\s@\"',}\]]+@(?:v[1-9][0-9]*|[0-9a-f]{40})$"
+)
+PINNED_URL_RE = re.compile(
+    r"^https?://(?:"
+    r"(?i:raw\.githubusercontent\.com/munhiny/berty-cicd)/(?:v[1-9][0-9]*|[0-9a-f]{40})/[^\s\"',}\]]+"
+    r"|(?i:github\.com/munhiny/berty-cicd)/(?i:raw|blob)/(?:v[1-9][0-9]*|[0-9a-f]{40})/[^\s\"',}\]]+"
+    r")$"
 )
 
 
@@ -33,10 +41,16 @@ def check_workflow_file(path: Path) -> tuple[list[str], int]:
     ref_count = 0
     for lineno, line in enumerate(text.splitlines(), start=1):
         code = COMMENT_RE.sub("", line)
-        for match in REPO_TOKEN_RE.finditer(code):
+        for match in ANY_REF_RE.finditer(code):
             token = match.group(0)
             ref_count += 1
-            if not PINNED_TOKEN_RE.match(token):
+            if token.lower().startswith(("http://", "https://")):
+                if not PINNED_URL_RE.match(token):
+                    errors.append(
+                        f"{path.name}:{lineno}: unpinned URL {token!r} "
+                        "(expected /v<N>/ or /<40-char lowercase commit SHA>/)"
+                    )
+            elif not PINNED_TOKEN_RE.match(token):
                 errors.append(
                     f"{path.name}:{lineno}: unpinned reference {token!r} "
                     "(expected /<path>@v<N> or /<path>@<40-char lowercase commit SHA>)"
