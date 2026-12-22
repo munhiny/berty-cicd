@@ -271,12 +271,40 @@ the sections above). `examples/app-ci.yml` is the caller to copy.
   `<base-ref>` for non-ASCII bytes and disallowed internal references.
 - `scripts/weekly-health-report.py`: stdlib Python audit used by
   `weekly-health.yml`.
+- `scripts/release-tag.sh`: moves the `v1` release tag on `origin` to a
+  verified commit on `origin/main` (requires green `ci.yml` at that exact
+  commit, and a green caller workflow run under the same owner whose
+  `referenced_workflows` executed every workflow from this repo at that exact
+  commit; records `previous: <sha>` in the tag message and pushes with
+  `--force-with-lease`). Supports `--dry-run` and `--rollback <sha>` (only to
+  an ancestor of the current tag).
 
 This repository's own CI (`.github/workflows/ci.yml`) runs `ruff check`,
 `ruff format --check`, `vulture`, offline unit tests for `check-vulns.py`,
-`check-secrets.sh`, `check-hygiene-diff.sh`, and `weekly-health-report.py`,
-`shellcheck -S warning scripts/*.sh`, and the secrets/hygiene diff gates.
+`check-secrets.sh`, `check-hygiene-diff.sh`, `weekly-health-report.py`, and
+`release-tag.sh`, `shellcheck -S warning scripts/*.sh`, and the
+secrets/hygiene diff gates.
 `.github/workflows/weekly.yml` runs the weekly health audit on Monday 06:00 AEST.
+
+## Release Tag (`v1`)
+
+Caller repositories pin reusable workflows to `@v1` instead of `@main` so a
+change on `main` does not roll out to every repository until it has been tested
+against a real caller. Move `v1` only through `scripts/release-tag.sh`:
+
+```bash
+# Dry-run first against a green caller run that executed the target commit:
+GH_TOKEN=$(gh auth token --user munhiny) \
+  scripts/release-tag.sh --caller-repo munhiny/berty-api --caller-run <RUN_ID> --dry-run
+
+# Move v1 to origin/main (or pass --sha <40-char-sha>):
+GH_TOKEN=$(gh auth token --user munhiny) \
+  scripts/release-tag.sh --caller-repo munhiny/berty-api --caller-run <RUN_ID>
+
+# Roll back v1 to an earlier commit on origin/main with green CI:
+GH_TOKEN=$(gh auth token --user munhiny) \
+  scripts/release-tag.sh --rollback <40-char-sha>
+```
 
 ## Self-hosted Runner
 
