@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import importlib.util
 import io
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -212,6 +213,133 @@ class Locks(unittest.TestCase):
             self.assertEqual(names(uv), ["svc"])
             self.assertEqual(names(reqs), ["tools/requirements-dev.txt"])
             self.assertEqual(names(go), ["."])
+
+
+class ToolPinningTests(unittest.TestCase):
+    """Guardrails ensuring shared workflows and check-vulns.py pin all tool versions."""
+
+    EXACT_SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+    EXACT_VULTURE_OR_TOOL_RE = re.compile(
+        r"^[a-z0-9_-]+(?:@|==)[0-9]+\.[0-9]+(?:\.[0-9]+)?$"
+    )
+    DIGEST_IMAGE_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+
+    def test_check_vulns_pins_pip_audit_and_govulncheck(self) -> None:
+        src = (Path(__file__).resolve().parent / "check-vulns.py").read_text(
+            encoding="utf-8"
+        )
+        m_pa = re.search(r'"uvx",\s*"([^"]+)"', src)
+        self.assertIsNotNone(m_pa, "check-vulns.py missing uvx pip-audit call")
+        self.assertRegex(
+            m_pa.group(1),
+            r"^pip-audit==[0-9]+\.[0-9]+\.[0-9]+$",
+            f"pip-audit must be pinned to exact X.Y.Z, got {m_pa.group(1)!r}",
+        )
+        m_gv = re.search(r'"(golang\.org/x/vuln/cmd/govulncheck@[^"]+)"', src)
+        self.assertIsNotNone(m_gv, "check-vulns.py missing govulncheck call")
+        self.assertRegex(
+            m_gv.group(1),
+            r"^golang\.org/x/vuln/cmd/govulncheck@v[0-9]+\.[0-9]+\.[0-9]+$",
+            f"govulncheck must be pinned to exact @vX.Y.Z, got {m_gv.group(1)!r}",
+        )
+
+    def test_workflows_pin_uv_node_go_uvx_and_docker_linters(self) -> None:
+        repo = Path(__file__).resolve().parent.parent
+        wf_files = sorted((repo / ".github" / "workflows").glob("*.yml"))
+        self.assertTrue(wf_files)
+
+        uv_steps = 0
+        node_steps = 0
+        go_steps = 0
+        uvx_calls = 0
+        docker_linters = 0
+        for wf in wf_files:
+            lines = wf.read_text(encoding="utf-8").splitlines()
+            for idx, line in enumerate(lines):
+                if re.search(r"uses:\s*astral-sh/setup-uv@", line):
+                    uv_steps += 1
+                    indent = len(line) - len(line.lstrip())
+                    block = []
+                    for nxt in lines[idx + 1 : idx + 10]:
+                        if (
+                            nxt.strip()
+                            and (len(nxt) - len(nxt.lstrip())) <= indent
+                            and nxt.lstrip().startswith("- ")
+                        ):
+                            break
+                        block.append(nxt)
+                    m_ver = re.search(
+                        r'^\s*version:\s*["\']?([^"\'\s#]+)["\']?',
+                        "\n".join(block),
+                        flags=re.MULTILINE,
+                    )
+                    self.assertIsNotNone(
+                        m_ver, f"{wf.name}:{idx + 1}: setup-uv missing with.version"
+                    )
+                    self.assertRegex(
+                        m_ver.group(1),
+                        self.EXACT_SEMVER_RE,
+                        f"{wf.name}:{idx + 1}: bad uv version",
+                    )
+
+                m_node = re.search(
+                    r'^\s*node-version:\s*["\']?([^"\'\s#]+)["\']?', line
+                )
+                if m_node:
+                    node_steps += 1
+                    self.assertRegex(
+                        m_node.group(1),
+                        self.EXACT_SEMVER_RE,
+                        f"{wf.name}:{idx + 1}: bad node-version",
+                    )
+
+                m_go = re.search(r'^\s*go-version:\s*["\']?([^"\'\s#]+)["\']?', line)
+                if m_go:
+                    go_steps += 1
+                    self.assertRegex(
+                        m_go.group(1),
+                        self.EXACT_SEMVER_RE,
+                        f"{wf.name}:{idx + 1}: bad go-version",
+                    )
+
+                for m_uvx in re.finditer(r"\buvx\s+([^\s)\"']+)", line):
+                    uvx_calls += 1
+                    self.assertRegex(
+                        m_uvx.group(1),
+                        self.EXACT_VULTURE_OR_TOOL_RE,
+                        f"{wf.name}:{idx + 1}: unpinned uvx tool {m_uvx.group(1)!r}",
+                    )
+
+                if re.search(r"\bnpx\s+tsc\b", line):
+                    self.fail(
+                        f"{wf.name}:{idx + 1}: use npx --no-install tsc instead of bare npx tsc"
+                    )
+
+                for m_img in re.finditer(
+                    r"\b((?:koalaman/shellcheck-alpine|hadolint/hadolint):[^\s\"']+)",
+                    line,
+                ):
+                    docker_linters += 1
+                    self.assertRegex(
+                        m_img.group(1),
+                        self.DIGEST_IMAGE_RE,
+                        f"{wf.name}:{idx + 1}: linter image {m_img.group(1)!r} missing @sha256 digest",
+                    )
+
+        self.assertGreaterEqual(uv_steps, 5)
+        self.assertGreaterEqual(node_steps, 3)
+        self.assertGreaterEqual(go_steps, 1)
+        self.assertGreaterEqual(uvx_calls, 4)
+        self.assertGreaterEqual(docker_linters, 3)
+
+    def test_pin_regexes_reject_floating_specs(self) -> None:
+        for bad in ("22", "22.x", "stable", "latest", ""):
+            self.assertIsNone(self.EXACT_SEMVER_RE.match(bad))
+        for bad_tool in ("ruff", "mypy", "vulture", "pip-audit", "ruff>=0.13"):
+            self.assertIsNone(self.EXACT_VULTURE_OR_TOOL_RE.match(bad_tool))
+        self.assertIsNone(
+            self.DIGEST_IMAGE_RE.search("koalaman/shellcheck-alpine:v0.10.0")
+        )
 
 
 if __name__ == "__main__":

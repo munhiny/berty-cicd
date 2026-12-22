@@ -96,7 +96,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: contains(steps.detect.outputs.langs, 'node')
         with:
-          node-version: '22'
+          node-version: "22.24.0"
 
       - name: Node - install dependencies
         if: contains(steps.detect.outputs.langs, 'node')
@@ -166,6 +166,8 @@ jobs:
       - name: Python - install uv
         if: contains(steps.detect.outputs.langs, 'python')
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: "0.14.0"
 
       - name: Python - install deps
         if: contains(steps.detect.outputs.langs, 'python')
@@ -187,7 +189,7 @@ jobs:
           if uv run ruff --version >/dev/null 2>&1; then
             RUFF=(uv run ruff)
           elif [ "$STRICT_LINT" = "true" ]; then
-            RUFF=(uvx ruff)
+            RUFF=(uvx ruff==0.13.0)
           else
             echo "ruff not installed in project venv and strict-lint is false, skipping"
             exit 0

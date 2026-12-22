@@ -17,12 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: "0.14.0"
       - name: Ruff lint
         run: uv tool run ruff@0.13.0 check scripts/
       - name: Ruff format check
         run: uv tool run ruff@0.13.0 format --check scripts/
       - name: Vulture dead-code check
-        run: uvx vulture scripts/ --min-confidence 80
+        run: uvx vulture==2.16 scripts/ --min-confidence 80
       - name: check-vulns offline tests
         run: uv run --no-project --python 3.12 scripts/test_check_vulns.py
       - name: check-secrets offline tests
@@ -46,7 +48,7 @@ jobs:
       - name: ShellCheck
         # The runner has Docker (sidecar) and no shellcheck of its own.
         run: |
-          docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck-alpine:v0.10.0 \
+          docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck-alpine:v0.10.0@sha256:5921d946dac740cbeec2fb1c898747b6105e585130cc7f0602eec9a10f7ddb63 \
             shellcheck -S warning scripts/*.sh
       - name: Secrets and diff hygiene gates
         env:
