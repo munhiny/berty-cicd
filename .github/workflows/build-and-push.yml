@@ -280,6 +280,8 @@ jobs:
             exit 1
           fi
           echo "berty-cicd scripts verified at $ACTUAL_SHA (from job.workflow_sha $EXPECTED_SHA)"
+          cp .berty-cicd/scripts/check-image-packages.py "${RUNNER_TEMP}/check-image-packages.py"
+          rm -rf .berty-cicd
 
       - name: Build image
         if: inputs.platforms == ''
@@ -301,7 +303,7 @@ jobs:
           if [ "$ALLOW_NO_DB" = "true" ]; then
             EXTRA_ARGS+=(--allow-no-pkg-db)
           fi
-          python3 .berty-cicd/scripts/check-image-packages.py \
+          python3 "${RUNNER_TEMP}/check-image-packages.py" \
             --image "${{ inputs.registry }}/${{ inputs.image-name }}:${{ github.sha }}" \
             --lock "$LOCK_PATH" \
             "${EXTRA_ARGS[@]}"
@@ -343,7 +345,7 @@ jobs:
             EXTRA_ARGS+=(--allow-no-pkg-db)
           fi
           rc=0
-          python3 .berty-cicd/scripts/check-image-packages.py \
+          python3 "${RUNNER_TEMP}/check-image-packages.py" \
             --image "drift-check:${{ github.sha }}" \
             --lock "$LOCK_PATH" \
             "${EXTRA_ARGS[@]}" || rc=$?

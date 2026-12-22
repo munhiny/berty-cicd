@@ -16,13 +16,32 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 LOCK_LINE_RE = re.compile(r"^[A-Za-z0-9._+-]+=[A-Za-z0-9._:~+-]+$")
+NOT_FOUND_MARKERS = (
+    "could not find the file",
+    "no such file or directory",
+    "not found in container",
+)
+
+
+def _assert_regular_file(path: Path) -> None:
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"refusing non-regular package database file: {path}")
+
+
+def _assert_real_dir(path: Path) -> None:
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"refusing non-regular package database directory: {path}")
 
 
 def parse_apk_db(path: Path) -> list[str]:
@@ -69,9 +88,14 @@ def parse_dpkg_status(path: Path) -> list[str]:
 
 def parse_pacman_local(local_dir: Path) -> list[str]:
     packages: set[str] = set()
-    for desc in sorted(local_dir.glob("*/desc")):
-        if not desc.is_file():
+    for entry in sorted(local_dir.iterdir()):
+        if entry.name == "ALPM_DB_VERSION":
             continue
+        _assert_real_dir(entry)
+        desc = entry / "desc"
+        if not desc.exists() and not desc.is_symlink():
+            continue
+        _assert_regular_file(desc)
         lines = desc.read_text(encoding="utf-8", errors="replace").splitlines()
         name = ""
         version = ""
@@ -87,23 +111,33 @@ def parse_pacman_local(local_dir: Path) -> list[str]:
 
 def read_packages_from_rootfs(rootfs: Path) -> tuple[str, list[str]] | None:
     apk_db = rootfs / "lib" / "apk" / "db" / "installed"
-    if apk_db.is_file():
+    if apk_db.exists() or apk_db.is_symlink():
+        _assert_regular_file(apk_db)
         return ("alpine", parse_apk_db(apk_db))
 
     dpkg_status = rootfs / "var" / "lib" / "dpkg" / "status"
-    if dpkg_status.is_file():
+    if dpkg_status.exists() or dpkg_status.is_symlink():
+        _assert_regular_file(dpkg_status)
         return ("debian", parse_dpkg_status(dpkg_status))
 
     pacman_local = rootfs / "var" / "lib" / "pacman" / "local"
-    if pacman_local.is_dir() and any(pacman_local.glob("*/desc")):
-        return ("arch", parse_pacman_local(pacman_local))
+    if pacman_local.exists() or pacman_local.is_symlink():
+        _assert_real_dir(pacman_local)
+        pkgs = parse_pacman_local(pacman_local)
+        if pkgs:
+            return ("arch", pkgs)
 
     return None
 
 
+def _is_docker_cp_not_found(stderr: str) -> bool:
+    low = stderr.lower()
+    return any(marker in low for marker in NOT_FOUND_MARKERS)
+
+
 def extract_pkg_dbs_from_image(image: str, dest: Path) -> None:
     created = subprocess.run(
-        ["docker", "create", image],
+        ["docker", "create", image, "/nonexistent-drift-check"],
         capture_output=True,
         text=True,
         check=False,
@@ -129,6 +163,10 @@ def extract_pkg_dbs_from_image(image: str, dest: Path) -> None:
             )
             if cp.returncode == 0:
                 break
+            if not _is_docker_cp_not_found(cp.stderr):
+                raise RuntimeError(
+                    f"docker cp {src_path} failed (exit {cp.returncode}): {cp.stderr.strip()}"
+                )
     finally:
         subprocess.run(
             ["docker", "rm", "-f", container_id],

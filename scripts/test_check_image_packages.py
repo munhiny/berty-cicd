@@ -159,11 +159,136 @@ class CheckImagePackagesTests(unittest.TestCase):
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertIn("check-image-packages.py", text)
         self.assertIn("package-lock-path", text)
+        rm_idx = text.index("rm -rf .berty-cicd")
         build_idx = text.index("- name: Build image")
-        check_idx = text.index("check-image-packages.py")
+        check_idx = text.index("- name: Check image packages")
         push_idx = text.index("- name: Push image")
+        multi_check_idx = text.index("- name: Check image packages (multi-arch native)")
+        multi_push_idx = text.index("- name: Build and push image (multi-arch)")
+        self.assertLess(rm_idx, build_idx)
         self.assertLess(build_idx, check_idx)
         self.assertLess(check_idx, push_idx)
+        self.assertLess(rm_idx, multi_check_idx)
+        self.assertLess(multi_check_idx, multi_push_idx)
+
+    def test_break_docker_cp_daemon_error_never_swallowed_even_with_allow_no_pkg_db(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            stub = bin_dir / "docker"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "$1" = "create" ]; then echo "cid123"; exit 0; fi\n'
+                'if [ "$1" = "cp" ]; then echo "Cannot connect to the Docker daemon" >&2; exit 1; fi\n'
+                'if [ "$1" = "rm" ]; then exit 0; fi\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            lock = tmp / "image-packages.lock"
+            lock.write_text("tzdata=2026f-r0\n", encoding="utf-8")
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--image",
+                    "example:latest",
+                    "--lock",
+                    str(lock),
+                    "--allow-no-pkg-db",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode, 2, f"stdout={proc.stdout} stderr={proc.stderr}"
+            )
+            self.assertIn("Cannot connect to the Docker daemon", proc.stderr)
+
+    def test_docker_cp_not_found_and_dummy_command_on_create(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            log_file = tmp / "create.log"
+            stub = bin_dir / "docker"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                f'if [ "$1" = "create" ]; then echo "$*" > "{log_file}"; echo "cid123"; exit 0; fi\n'
+                'if [ "$1" = "cp" ]; then echo "Error response from daemon: Could not find the file in container cid123" >&2; exit 1; fi\n'
+                'if [ "$1" = "rm" ]; then exit 0; fi\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            lock = tmp / "image-packages.lock"
+            lock.write_text("tzdata=2026f-r0\n", encoding="utf-8")
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+            denied = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--image",
+                    "scratch:latest",
+                    "--lock",
+                    str(lock),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(denied.returncode, 2)
+            create_args = log_file.read_text(encoding="utf-8").strip().split()
+            self.assertGreaterEqual(
+                len(create_args),
+                3,
+                f"docker create must pass a dummy command after image name, got: {create_args}",
+            )
+
+            allowed = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--image",
+                    "scratch:latest",
+                    "--lock",
+                    str(lock),
+                    "--allow-no-pkg-db",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(allowed.returncode, 0, f"stderr: {allowed.stderr}")
+
+    def test_break_symlink_package_db_refused_with_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            outside = tmp / "outside-db"
+            outside.write_text("P:tzdata\nV:2026f-r0\n\n", encoding="utf-8")
+            rootfs = tmp / "rootfs"
+            apk_dir = rootfs / "lib" / "apk" / "db"
+            apk_dir.mkdir(parents=True)
+            (apk_dir / "installed").symlink_to(outside)
+            lock = tmp / "image-packages.lock"
+            lock.write_text("tzdata=2026f-r0\n", encoding="utf-8")
+
+            proc = run_cli("--rootfs", str(rootfs), "--lock", str(lock))
+            self.assertEqual(
+                proc.returncode, 2, f"stdout={proc.stdout} stderr={proc.stderr}"
+            )
+            self.assertIn("non-regular", proc.stderr.lower())
 
 
 if __name__ == "__main__":
