@@ -145,6 +145,45 @@ class FrontendBuildCheckTests(unittest.TestCase):
             self.assertIn("web/package.json", proc.stderr)
             self.assertEqual(invocations, [])
 
+    def test_fails_loudly_on_non_object_json_package_json(self) -> None:
+        for payload in ("null\n", "[]\n", "42\n"):
+            with self.subTest(payload=payload.strip()):
+                with tempfile.TemporaryDirectory() as td:
+                    tmp_path = Path(td)
+                    target = tmp_path / "web"
+                    target.mkdir()
+                    (target / "package.json").write_text(payload, encoding="utf-8")
+                    proc, invocations = run_snippet(tmp_path, "web")
+                    self.assertNotEqual(
+                        proc.returncode,
+                        0,
+                        f"non-object package.json ({payload.strip()}) must fail, not skip",
+                    )
+                    self.assertIn("web/package.json", proc.stderr)
+                    self.assertEqual(invocations, [])
+
+    def test_uncaught_node_exit_1_is_never_treated_as_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            target = tmp_path / "web"
+            target.mkdir()
+            (target / "package.json").write_text('{"scripts": {}}\n', encoding="utf-8")
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir(exist_ok=True)
+            node_stub = bin_dir / "node"
+            node_stub.write_text(
+                "#!/usr/bin/env bash\necho 'simulated uncaught error' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            node_stub.chmod(0o755)
+            proc, invocations = run_snippet(tmp_path, "web")
+            self.assertEqual(
+                proc.returncode,
+                1,
+                "node exit code 1 (uncaught error) must fail the step, not skip",
+            )
+            self.assertEqual(invocations, [])
+
 
 if __name__ == "__main__":
     unittest.main()
