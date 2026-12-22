@@ -173,6 +173,10 @@ def check_self_checkout_pins(text: str) -> list[str]:
             errors.append(
                 "self-checkout must be followed by a step checking git -C .berty-cicd rev-parse HEAD against job.workflow_sha"
             )
+        if 'rev-parse --verify "${EXPECTED_SHA}^{commit}"' not in text:
+            errors.append(
+                'self-checkout verification step must peel EXPECTED_SHA to a commit via rev-parse --verify "${EXPECTED_SHA}^{commit}" (annotated tag support)'
+            )
         if not re.search(r"EXPECTED_SHA:\s*\$\{\{\s*job\.workflow_sha\s*\}\}", text):
             errors.append(
                 "self-checkout verification step must bind EXPECTED_SHA to ${{ job.workflow_sha }}"
@@ -212,6 +216,12 @@ class TestSelfCheckoutPins(unittest.TestCase):
         no_verify = wf.replace("git -C .berty-cicd rev-parse HEAD", "echo ok")
         self.assertNotEqual(no_verify, wf)
         self.assertTrue(check_self_checkout_pins(no_verify))
+
+        no_peel = wf.replace(
+            'rev-parse --verify "${EXPECTED_SHA}^{commit}"', "echo $EXPECTED_SHA"
+        )
+        self.assertNotEqual(no_peel, wf)
+        self.assertTrue(check_self_checkout_pins(no_peel))
 
         with_cicd_ref = wf.replace(
             "      all-deps:",

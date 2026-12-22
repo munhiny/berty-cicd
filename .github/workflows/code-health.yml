@@ -91,12 +91,13 @@ jobs:
             echo "::error::job.workflow_sha is empty; refusing to run unpinned berty-cicd scripts"
             exit 1
           fi
+          EXPECTED_COMMIT="$(git -C .berty-cicd rev-parse --verify "${EXPECTED_SHA}^{commit}")"
           ACTUAL_SHA="$(git -C .berty-cicd rev-parse HEAD)"
-          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-            echo "::error::.berty-cicd HEAD ($ACTUAL_SHA) does not match job.workflow_sha ($EXPECTED_SHA)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_COMMIT" ]; then
+            echo "::error::.berty-cicd HEAD ($ACTUAL_SHA) does not match job.workflow_sha ($EXPECTED_SHA -> $EXPECTED_COMMIT)"
             exit 1
           fi
-          echo "berty-cicd scripts verified at $ACTUAL_SHA"
+          echo "berty-cicd scripts verified at $ACTUAL_SHA (from job.workflow_sha $EXPECTED_SHA)"
 
       - name: Resolve base ref
         id: base
