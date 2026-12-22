@@ -27,19 +27,29 @@ def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
     return res.stdout.strip()
 
 
-def _make_fake_gh(bin_dir: Path, responses: dict[str, tuple[int, str]]) -> Path:
+def _make_fake_gh(
+    bin_dir: Path,
+    responses: dict[str, tuple[int, str]],
+    *,
+    hook_cmd: str = "",
+) -> Path:
     """Create a fake `gh` CLI that answers `gh api <endpoint>` from a JSON map."""
     resp_file = bin_dir / "gh_responses.json"
     resp_file.write_text(json.dumps(responses), encoding="utf-8")
+    hook_file = bin_dir / "gh_hook.sh"
+    hook_file.write_text(hook_cmd, encoding="utf-8")
     gh_path = bin_dir / "gh"
     gh_path.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, sys\n"
+        "import json, subprocess, sys\n"
         f"data = json.loads(open({str(resp_file)!r}, encoding='utf-8').read())\n"
+        f"hook = open({str(hook_file)!r}, encoding='utf-8').read().strip()\n"
         "args = sys.argv[1:]\n"
         "if len(args) >= 2 and args[0] == 'api':\n"
         "    endpoint = args[1]\n"
         "    if endpoint in data:\n"
+        "        if hook and '/actions/runs/' in endpoint:\n"
+        "            subprocess.run(['bash', '-c', hook], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
         "        rc, out = data[endpoint]\n"
         "        sys.stdout.write(out)\n"
         "        sys.exit(rc)\n"
@@ -90,6 +100,11 @@ class ReleaseTagTests(unittest.TestCase):
         _git(self.repo, "add", "README.md", env=self.git_env)
         _git(self.repo, "commit", "-m", "second", env=self.git_env)
         self.sha2 = _git(self.repo, "rev-parse", "HEAD", env=self.git_env)
+
+        (self.repo / "README.md").write_text("v3\n", encoding="utf-8")
+        _git(self.repo, "add", "README.md", env=self.git_env)
+        _git(self.repo, "commit", "-m", "third", env=self.git_env)
+        self.sha3 = _git(self.repo, "rev-parse", "HEAD", env=self.git_env)
         _git(self.repo, "push", "origin", "main", env=self.git_env)
 
         # Create a commit on a feature branch that is NOT on origin/main.
@@ -131,8 +146,29 @@ class ReleaseTagTests(unittest.TestCase):
         *,
         status: str = "completed",
         conclusion: str = "success",
-        workflow_path: str = "munhiny/berty-cicd/.github/workflows/app-ci.yml@main",
+        referenced_workflows: list[dict[str, str]] | None = None,
     ) -> str:
+        refs = (
+            referenced_workflows
+            if referenced_workflows is not None
+            else [
+                {
+                    "path": "munhiny/berty-cicd/.github/workflows/app-ci.yml@main",
+                    "ref": "refs/heads/main",
+                    "sha": cicd_sha,
+                },
+                {
+                    "path": f"munhiny/berty-cicd/.github/workflows/build-and-push.yml@{cicd_sha}",
+                    "ref": "refs/heads/main",
+                    "sha": cicd_sha,
+                },
+                {
+                    "path": f"munhiny/berty-cicd/.github/workflows/vuln-check.yml@{cicd_sha}",
+                    "ref": "refs/heads/main",
+                    "sha": cicd_sha,
+                },
+            ]
+        )
         return json.dumps(
             {
                 "id": run_id,
@@ -140,13 +176,7 @@ class ReleaseTagTests(unittest.TestCase):
                 "head_sha": "ff6db15c02cec4c7e0121f252e629ea87188d67f",
                 "status": status,
                 "conclusion": conclusion,
-                "referenced_workflows": [
-                    {
-                        "path": workflow_path,
-                        "ref": "refs/heads/main",
-                        "sha": cicd_sha,
-                    }
-                ],
+                "referenced_workflows": refs,
             }
         )
 
@@ -154,8 +184,10 @@ class ReleaseTagTests(unittest.TestCase):
         self,
         args: list[str],
         responses: dict[str, tuple[int, str]],
+        *,
+        hook_cmd: str = "",
     ) -> subprocess.CompletedProcess[str]:
-        _make_fake_gh(self.bin_dir, responses)
+        _make_fake_gh(self.bin_dir, responses, hook_cmd=hook_cmd)
         env = {
             **self.git_env,
             "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
@@ -186,24 +218,72 @@ class ReleaseTagTests(unittest.TestCase):
             ),
         }
 
-    def test_happy_path_moves_annotated_tag_on_origin_and_refuses_noop(self) -> None:
+    def test_happy_path_creates_and_moves_tag_with_previous_record_and_prints_workflows(
+        self,
+    ) -> None:
+        # Initial create at sha2 (no previous tag).
         res = self._run_script(
-            ["--caller-repo", "munhiny/berty-api", "--caller-run", "51090191501"],
+            [
+                "--sha",
+                self.sha2,
+                "--caller-repo",
+                "munhiny/berty-api",
+                "--caller-run",
+                "51090191501",
+            ],
             self._good_responses(self.sha2),
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        origin_tag = _git(self.origin, "rev-parse", "v1^{commit}", env=self.git_env)
-        self.assertEqual(origin_tag, self.sha2)
-        obj_type = _git(self.origin, "cat-file", "-t", "refs/tags/v1", env=self.git_env)
-        self.assertEqual(obj_type, "tag")
+        self.assertIn("previous: none", res.stdout)
+        self.assertIn("app-ci.yml", res.stdout)
+        self.assertIn("build-and-push.yml", res.stdout)
+        self.assertEqual(
+            _git(self.origin, "rev-parse", "v1^{commit}", env=self.git_env), self.sha2
+        )
+        self.assertEqual(
+            _git(self.origin, "cat-file", "-t", "refs/tags/v1", env=self.git_env), "tag"
+        )
+        tag_msg1 = _git(
+            self.origin, "tag", "-l", "--format=%(contents)", "v1", env=self.git_env
+        )
+        self.assertIn("previous: none", tag_msg1)
 
-        # Re-running when v1 already points to sha2 must refuse a no-op force-push.
+        # Re-running when v1 already points to sha2 must refuse a no-op push.
         res_dup = self._run_script(
-            ["--caller-repo", "munhiny/berty-api", "--caller-run", "51090191501"],
+            [
+                "--sha",
+                self.sha2,
+                "--caller-repo",
+                "munhiny/berty-api",
+                "--caller-run",
+                "51090191501",
+            ],
             self._good_responses(self.sha2),
         )
         self.assertNotEqual(res_dup.returncode, 0)
         self.assertIn("already points", res_dup.stderr)
+
+        # Moving v1 forward from sha2 to sha3 records previous: <sha2> in stdout and tag message.
+        res2 = self._run_script(
+            [
+                "--sha",
+                self.sha3,
+                "--caller-repo",
+                "munhiny/berty-api",
+                "--caller-run",
+                "51090191501",
+            ],
+            self._good_responses(self.sha3),
+        )
+        self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+        self.assertIn(f"previous: {self.sha2}", res2.stdout)
+        tag_msg2 = _git(
+            self.origin, "tag", "-l", "--format=%(contents)", "v1", env=self.git_env
+        )
+        self.assertIn(f"previous: {self.sha2}", tag_msg2)
+        self.assertEqual(
+            _git(self.origin, "rev-parse", "v1^{commit}", env=self.git_env), self.sha3
+        )
 
     def test_dry_run_validates_without_mutating_tags(self) -> None:
         res = self._run_script(
@@ -214,21 +294,10 @@ class ReleaseTagTests(unittest.TestCase):
                 "--caller-run",
                 "51090191501",
             ],
-            self._good_responses(self.sha2),
+            self._good_responses(self.sha3),
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("dry-run", res.stdout.lower())
-        tags = _git(self.origin, "tag", "-l", env=self.git_env)
-        self.assertEqual(tags, "")
-
-    def test_refuses_dirty_working_tree(self) -> None:
-        (self.repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
-        res = self._run_script(
-            ["--caller-repo", "munhiny/berty-api", "--caller-run", "51090191501"],
-            self._good_responses(self.sha2),
-        )
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("working tree is not clean", res.stderr)
         self.assertEqual(_git(self.origin, "tag", "-l", env=self.git_env), "")
 
     def test_refuses_commit_not_on_origin_main(self) -> None:
@@ -264,13 +333,13 @@ class ReleaseTagTests(unittest.TestCase):
 
     def test_refuses_red_or_missing_cicd_ci(self) -> None:
         bad_ci = {
-            f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha2}&per_page=50": (
+            f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha3}&per_page=50": (
                 0,
-                self._cicd_runs_payload(self.sha2, conclusion="failure"),
+                self._cicd_runs_payload(self.sha3, conclusion="failure"),
             ),
             "repos/munhiny/berty-api/actions/runs/51090191501": (
                 0,
-                self._caller_run_payload(51090191501, self.sha2),
+                self._caller_run_payload(51090191501, self.sha3),
             ),
         }
         res = self._run_script(
@@ -283,13 +352,13 @@ class ReleaseTagTests(unittest.TestCase):
 
     def test_refuses_red_caller_run(self) -> None:
         bad_caller = {
-            f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha2}&per_page=50": (
+            f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha3}&per_page=50": (
                 0,
-                self._cicd_runs_payload(self.sha2),
+                self._cicd_runs_payload(self.sha3),
             ),
             "repos/munhiny/berty-api/actions/runs/51090191501": (
                 0,
-                self._caller_run_payload(51090191501, self.sha2, conclusion="failure"),
+                self._caller_run_payload(51090191501, self.sha3, conclusion="failure"),
             ),
         }
         res = self._run_script(
@@ -301,9 +370,9 @@ class ReleaseTagTests(unittest.TestCase):
 
     def test_refuses_caller_run_for_different_commit(self) -> None:
         wrong_sha_caller = {
-            f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha2}&per_page=50": (
+            f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha3}&per_page=50": (
                 0,
-                self._cicd_runs_payload(self.sha2),
+                self._cicd_runs_payload(self.sha3),
             ),
             "repos/munhiny/berty-api/actions/runs/51090191501": (
                 0,
@@ -315,21 +384,155 @@ class ReleaseTagTests(unittest.TestCase):
             wrong_sha_caller,
         )
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("did not execute", res.stderr)
+        self.assertIn("app-ci.yml", res.stderr)
         self.assertEqual(_git(self.origin, "tag", "-l", env=self.git_env), "")
 
+    def test_refuses_mixed_caller_run_from_real_51090191501_shape(self) -> None:
+        # Built from real munhiny/berty-api run 51090191501 where code-health.yml came from
+        # an older main commit while app-ci/build-and-push/sync-image-sha/vuln-check came from target.
+        mixed_refs = [
+            {
+                "path": "munhiny/berty-cicd/.github/workflows/code-health.yml@main",
+                "ref": "refs/heads/main",
+                "sha": self.sha1,
+            },
+            {
+                "path": "munhiny/berty-cicd/.github/workflows/app-ci.yml@feat/task-2413-local-workflow-refs",
+                "ref": "refs/heads/feat/task-2413-local-workflow-refs",
+                "sha": self.sha3,
+            },
+            {
+                "path": f"munhiny/berty-cicd/.github/workflows/build-and-push.yml@{self.sha3}",
+                "ref": "refs/heads/feat/task-2413-local-workflow-refs",
+                "sha": self.sha3,
+            },
+            {
+                "path": f"munhiny/berty-cicd/.github/workflows/sync-image-sha.yml@{self.sha3}",
+                "ref": "refs/heads/feat/task-2413-local-workflow-refs",
+                "sha": self.sha3,
+            },
+            {
+                "path": f"munhiny/berty-cicd/.github/workflows/vuln-check.yml@{self.sha3}",
+                "ref": "refs/heads/feat/task-2413-local-workflow-refs",
+                "sha": self.sha3,
+            },
+        ]
+        mixed_resp = {
+            f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha3}&per_page=50": (
+                0,
+                self._cicd_runs_payload(self.sha3),
+            ),
+            "repos/munhiny/berty-api/actions/runs/51090191501": (
+                0,
+                self._caller_run_payload(
+                    51090191501, self.sha3, referenced_workflows=mixed_refs
+                ),
+            ),
+        }
+        res = self._run_script(
+            ["--caller-repo", "munhiny/berty-api", "--caller-run", "51090191501"],
+            mixed_resp,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("code-health.yml", res.stderr)
+        self.assertIn(self.sha1, res.stderr)
+        self.assertEqual(_git(self.origin, "tag", "-l", env=self.git_env), "")
+
+    def test_refuses_caller_repo_with_different_owner(self) -> None:
+        res = self._run_script(
+            ["--caller-repo", "someone-else/berty-api", "--caller-run", "51090191501"],
+            self._good_responses(self.sha3, caller_repo="someone-else/berty-api"),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("owner", res.stderr)
+        self.assertEqual(_git(self.origin, "tag", "-l", env=self.git_env), "")
+
+    def test_refuses_concurrent_tag_move_on_origin_with_force_with_lease(self) -> None:
+        # First set v1 to sha1.
+        res1 = self._run_script(
+            [
+                "--sha",
+                self.sha1,
+                "--caller-repo",
+                "munhiny/berty-api",
+                "--caller-run",
+                "51090191501",
+            ],
+            self._good_responses(self.sha1),
+        )
+        self.assertEqual(res1.returncode, 0, res1.stderr + res1.stdout)
+
+        # Simulate someone else moving v1 on origin to sha2 AFTER the script's fetch, before push.
+        hook = (
+            f"git -C {str(self.origin)!r} tag -f -a v1 {self.sha2} -m 'concurrent move'"
+        )
+        res_race = self._run_script(
+            [
+                "--sha",
+                self.sha3,
+                "--caller-repo",
+                "munhiny/berty-api",
+                "--caller-run",
+                "51090191501",
+            ],
+            self._good_responses(self.sha3),
+            hook_cmd=hook,
+        )
+        self.assertNotEqual(res_race.returncode, 0)
+        self.assertIn("stale info", res_race.stderr)
+        # Origin's tag must stay at sha2, untouched by the stale push.
+        self.assertEqual(
+            _git(self.origin, "rev-parse", "v1^{commit}", env=self.git_env), self.sha2
+        )
+
     def test_refuses_missing_caller_flags_without_rollback(self) -> None:
-        res = self._run_script([], self._good_responses(self.sha2))
+        res = self._run_script([], self._good_responses(self.sha3))
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("--caller-repo", res.stderr)
 
-    def test_rollback_moves_tag_back_and_still_enforces_main_and_green_ci(self) -> None:
-        # First release sha2.
+    def test_rollback_requires_ancestor_of_current_tag_and_green_ci(self) -> None:
+        # Rollback when tag does not exist yet must be refused.
+        res_no_tag = self._run_script(
+            ["--rollback", self.sha1],
+            {
+                f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha1}&per_page=50": (
+                    0,
+                    self._cicd_runs_payload(self.sha1),
+                ),
+            },
+        )
+        self.assertNotEqual(res_no_tag.returncode, 0)
+        self.assertIn("does not exist", res_no_tag.stderr)
+
+        # Release sha2.
         res1 = self._run_script(
-            ["--caller-repo", "munhiny/berty-api", "--caller-run", "51090191501"],
+            [
+                "--sha",
+                self.sha2,
+                "--caller-repo",
+                "munhiny/berty-api",
+                "--caller-run",
+                "51090191501",
+            ],
             self._good_responses(self.sha2),
         )
         self.assertEqual(res1.returncode, 0, res1.stderr + res1.stdout)
+        self.assertEqual(
+            _git(self.origin, "rev-parse", "v1^{commit}", env=self.git_env), self.sha2
+        )
+
+        # Rollback FORWARD to newer sha3 (not an ancestor of sha2) must be refused.
+        res_fwd = self._run_script(
+            ["--rollback", self.sha3],
+            {
+                f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha3}&per_page=50": (
+                    0,
+                    self._cicd_runs_payload(self.sha3),
+                ),
+            },
+        )
+        self.assertNotEqual(res_fwd.returncode, 0)
+        self.assertIn("ancestor", res_fwd.stderr)
         self.assertEqual(
             _git(self.origin, "rev-parse", "v1^{commit}", env=self.git_env), self.sha2
         )
@@ -349,7 +552,7 @@ class ReleaseTagTests(unittest.TestCase):
             _git(self.origin, "rev-parse", "v1^{commit}", env=self.git_env), self.sha2
         )
 
-        # Rollback to sha1 with green CI succeeds without requiring a fresh caller run.
+        # Rollback to sha1 (ancestor of sha2) with green CI succeeds and records previous: sha2.
         res_rb = self._run_script(
             ["--rollback", self.sha1],
             {
@@ -360,6 +563,7 @@ class ReleaseTagTests(unittest.TestCase):
             },
         )
         self.assertEqual(res_rb.returncode, 0, res_rb.stderr + res_rb.stdout)
+        self.assertIn(f"previous: {self.sha2}", res_rb.stdout)
         self.assertEqual(
             _git(self.origin, "rev-parse", "v1^{commit}", env=self.git_env), self.sha1
         )
@@ -368,7 +572,7 @@ class ReleaseTagTests(unittest.TestCase):
         res = self._run_script(
             ["--caller-repo", "munhiny/berty-api", "--caller-run", "51090191501"],
             {
-                f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha2}&per_page=50": (
+                f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha3}&per_page=50": (
                     0,
                     "{not valid json",
                 ),

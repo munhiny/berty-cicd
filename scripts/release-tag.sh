@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Move the berty-cicd release tag (default: v1) to a verified commit on origin/main.
 # Refuses unless:
-#   - the working tree is clean
 #   - the target commit is a 40-char SHA on origin/main
 #   - the tag does not already point to that commit
 #   - berty-cicd's own .github/workflows/ci.yml is completed+success for that exact commit
-#   - (unless --rollback) a named caller workflow run is completed+success and executed
-#     a workflow from this repo at that exact commit SHA
+#   - (unless --rollback) a named caller workflow run (same owner as --cicd-repo) is
+#     completed+success and EVERY referenced workflow from this repo ran at that exact SHA
+#   - (for --rollback) the target commit is an ancestor of the commit the tag points at now
+# Pushes with --force-with-lease=refs/tags/<tag>:<previous_object> (plain create when new).
 set -euo pipefail
 
 TAG="v1"
@@ -77,9 +78,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Validate tag name (avoid arbitrary refs).
+# Validate tag name and repo slugs.
 if ! [[ "$TAG" =~ ^v[0-9]+(\.[0-9]+)*$ ]]; then
   die "invalid tag name '$TAG' (expected v<major>[.<minor>...], e.g. v1)"
+fi
+if ! [[ "$CICD_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  die "invalid --cicd-repo '$CICD_REPO' (expected owner/repo)"
 fi
 
 if [ "$ROLLBACK" -eq 0 ]; then
@@ -88,20 +92,20 @@ if [ "$ROLLBACK" -eq 0 ]; then
   if ! [[ "$CALLER_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
     die "invalid --caller-repo '$CALLER_REPO' (expected owner/repo)"
   fi
+  CICD_OWNER="${CICD_REPO%%/*}"
+  CALLER_OWNER="${CALLER_REPO%%/*}"
+  if [ "$CALLER_OWNER" != "$CICD_OWNER" ]; then
+    die "caller repo owner '$CALLER_OWNER' does not match --cicd-repo owner '$CICD_OWNER'"
+  fi
   if ! [[ "$CALLER_RUN" =~ ^[0-9]+$ ]]; then
     die "invalid --caller-run '$CALLER_RUN' (expected numeric run id)"
   fi
 fi
 
-# 1. Require a clean working tree.
-if [ -n "$(git status --porcelain)" ]; then
-  die "working tree is not clean; commit or remove local changes first"
-fi
+# 1. Fetch origin main and tags (--force so local tag reflects origin's current object).
+git fetch origin main --tags --force --quiet
 
-# 2. Fetch origin main and tags so ancestry and existing tag state are current.
-git fetch origin main --tags --quiet
-
-# 3. Resolve and validate target SHA.
+# 2. Resolve and validate target SHA.
 if [ -z "$TARGET_SHA" ]; then
   TARGET_SHA="$(git rev-parse origin/main)"
 fi
@@ -115,14 +119,26 @@ if ! git merge-base --is-ancestor "$TARGET_SHA" origin/main; then
   die "commit $TARGET_SHA is not on origin/main"
 fi
 
-# 4. Refuse no-op move if tag already points to TARGET_SHA.
-if CURRENT_TAG_SHA="$(git rev-parse --verify "refs/tags/${TAG}^{commit}" 2>/dev/null)"; then
-  if [ "$CURRENT_TAG_SHA" = "$TARGET_SHA" ]; then
+# 3. Inspect current tag state (commit and exact object SHA for --force-with-lease).
+PREV_OBJECT=""
+PREV_COMMIT=""
+if PREV_OBJECT="$(git rev-parse --verify "refs/tags/${TAG}" 2>/dev/null)"; then
+  PREV_COMMIT="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+  if [ "$PREV_COMMIT" = "$TARGET_SHA" ]; then
     die "tag $TAG already points to $TARGET_SHA"
   fi
 fi
 
-# 5. Require green berty-cicd CI (.github/workflows/ci.yml) at TARGET_SHA.
+if [ "$ROLLBACK" -eq 1 ]; then
+  if [ -z "$PREV_COMMIT" ]; then
+    die "tag $TAG does not exist on origin; nothing to roll back"
+  fi
+  if ! git merge-base --is-ancestor "$TARGET_SHA" "$PREV_COMMIT"; then
+    die "rollback target $TARGET_SHA is not an ancestor of current $TAG ($PREV_COMMIT)"
+  fi
+fi
+
+# 4. Require green berty-cicd CI (.github/workflows/ci.yml) at TARGET_SHA.
 CI_JSON="$(gh api "repos/${CICD_REPO}/actions/runs?head_sha=${TARGET_SHA}&per_page=50")" \
   || die "failed to query CI runs for ${CICD_REPO}@${TARGET_SHA}"
 
@@ -161,12 +177,14 @@ sys.stderr.write(
 sys.exit(1)
 ' "$TARGET_SHA" <<<"$CI_JSON"
 
-# 6. Unless rolling back, require a green caller run that executed this repo at TARGET_SHA.
+# 5. Unless rolling back, require a green caller run where EVERY referenced workflow from
+#    this repo executed at TARGET_SHA, and print which workflows were exercised.
+EXERCISED_WORKFLOWS=""
 if [ "$ROLLBACK" -eq 0 ]; then
   CALLER_JSON="$(gh api "repos/${CALLER_REPO}/actions/runs/${CALLER_RUN}")" \
     || die "failed to query caller run ${CALLER_REPO}#${CALLER_RUN}"
 
-  python3 -c '
+  EXERCISED_WORKFLOWS="$(python3 -c '
 import json, sys
 
 cicd_repo, target_sha, caller_repo, caller_run = sys.argv[1:5]
@@ -197,43 +215,61 @@ if not isinstance(refs, list):
     sys.exit(1)
 
 prefix = f"{cicd_repo}/.github/workflows/"
-matched = [
+ours = [
     r for r in refs
     if isinstance(r, dict)
     and isinstance(r.get("path"), str)
     and r["path"].startswith(prefix)
-    and r.get("sha") == target_sha
 ]
-if not matched:
-    seen = sorted(
-        {
-            "{} ({})".format(r.get("path"), r.get("sha"))
-            for r in refs
-            if isinstance(r, dict)
-            and isinstance(r.get("path"), str)
-            and r["path"].startswith(prefix)
-        }
-    )
+if not ours:
     sys.stderr.write(
-        f"release-tag: caller run {caller_repo}#{caller_run} did not execute "
-        f"{cicd_repo} at {target_sha} (saw: {seen})\n"
+        f"release-tag: caller run {caller_repo}#{caller_run} did not execute any workflow from {cicd_repo}\n"
     )
     sys.exit(1)
-' "$CICD_REPO" "$TARGET_SHA" "$CALLER_REPO" "$CALLER_RUN" <<<"$CALLER_JSON"
+
+mismatched = [r for r in ours if r.get("sha") != target_sha]
+if mismatched:
+    details = ", ".join(
+        "{} ({})".format(r.get("path"), r.get("sha")) for r in mismatched
+    )
+    sys.stderr.write(
+        f"release-tag: caller run {caller_repo}#{caller_run} had workflows not at {target_sha}: {details}\n"
+    )
+    sys.exit(1)
+
+names = sorted(
+    {r["path"][len(prefix):].split("@", 1)[0] for r in ours}
+)
+print(", ".join(names))
+' "$CICD_REPO" "$TARGET_SHA" "$CALLER_REPO" "$CALLER_RUN" <<<"$CALLER_JSON")"
 fi
 
+PREV_LABEL="${PREV_COMMIT:-none}"
 if [ "$ROLLBACK" -eq 1 ]; then
-  TAG_MSG="Rollback ${TAG} to ${TARGET_SHA}"
+  TAG_MSG="Rollback ${TAG} to ${TARGET_SHA} (previous: ${PREV_LABEL})"
 else
-  TAG_MSG="Release ${TAG} at ${TARGET_SHA} (verified by ${CALLER_REPO} run ${CALLER_RUN})"
+  TAG_MSG="Release ${TAG} at ${TARGET_SHA} (previous: ${PREV_LABEL}; verified by ${CALLER_REPO} run ${CALLER_RUN}; workflows: ${EXERCISED_WORKFLOWS})"
+fi
+
+echo "release-tag: ${TAG} previous: ${PREV_LABEL} -> target: ${TARGET_SHA}"
+if [ -n "$EXERCISED_WORKFLOWS" ]; then
+  echo "release-tag: caller ${CALLER_REPO}#${CALLER_RUN} exercised workflows: ${EXERCISED_WORKFLOWS}"
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "dry-run: would create annotated tag ${TAG} at ${TARGET_SHA} (${TAG_MSG})"
-  echo "dry-run: would push origin refs/tags/${TAG} with --force"
+  if [ -n "$PREV_OBJECT" ]; then
+    echo "dry-run: would push origin refs/tags/${TAG} with --force-with-lease=refs/tags/${TAG}:${PREV_OBJECT}"
+  else
+    echo "dry-run: would create origin refs/tags/${TAG}"
+  fi
   exit 0
 fi
 
 git tag -f -a "$TAG" "$TARGET_SHA" -m "$TAG_MSG"
-git push origin "refs/tags/${TAG}" --force
+if [ -n "$PREV_OBJECT" ]; then
+  git push origin "refs/tags/${TAG}" "--force-with-lease=refs/tags/${TAG}:${PREV_OBJECT}"
+else
+  git push origin "refs/tags/${TAG}"
+fi
 echo "release-tag: moved ${TAG} to ${TARGET_SHA} (${TAG_MSG})"

@@ -272,10 +272,12 @@ the sections above). `examples/app-ci.yml` is the caller to copy.
 - `scripts/weekly-health-report.py`: stdlib Python audit used by
   `weekly-health.yml`.
 - `scripts/release-tag.sh`: moves the `v1` release tag on `origin` to a
-  verified commit on `origin/main` (requires a clean tree, green `ci.yml` at
-  that exact commit, and a green caller workflow run whose
-  `referenced_workflows` executed this repo at that exact commit). Supports
-  `--dry-run` and `--rollback <sha>`.
+  verified commit on `origin/main` (requires green `ci.yml` at that exact
+  commit, and a green caller workflow run under the same owner whose
+  `referenced_workflows` executed every workflow from this repo at that exact
+  commit; records `previous: <sha>` in the tag message and pushes with
+  `--force-with-lease`). Supports `--dry-run` and `--rollback <sha>` (only to
+  an ancestor of the current tag).
 
 This repository's own CI (`.github/workflows/ci.yml`) runs `ruff check`,
 `ruff format --check`, `vulture`, offline unit tests for `check-vulns.py`,
