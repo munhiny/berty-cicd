@@ -40,11 +40,6 @@ on:
         required: false
         type: number
         default: 15
-      cicd-ref:
-        description: 'Ref of munhiny/berty-cicd to fetch shared scripts from'
-        required: false
-        type: string
-        default: main
       allow-vendor-names:
         description: 'Allow vendor names in diff hygiene (still blocks plan IDs and non-ASCII)'
         required: false
@@ -83,9 +78,26 @@ jobs:
       - name: Fetch shared scripts
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          repository: munhiny/berty-cicd
-          ref: ${{ inputs.cicd-ref }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .berty-cicd
+
+      - name: Verify shared scripts commit
+        env:
+          EXPECTED_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EXPECTED_SHA" ]; then
+            echo "::error::job.workflow_sha is empty; refusing to run unpinned berty-cicd scripts"
+            exit 1
+          fi
+          EXPECTED_COMMIT="$(git -C .berty-cicd rev-parse --verify "${EXPECTED_SHA}^{commit}")"
+          ACTUAL_SHA="$(git -C .berty-cicd rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_COMMIT" ]; then
+            echo "::error::.berty-cicd HEAD ($ACTUAL_SHA) does not match job.workflow_sha ($EXPECTED_SHA -> $EXPECTED_COMMIT)"
+            exit 1
+          fi
+          echo "berty-cicd scripts verified at $ACTUAL_SHA (from job.workflow_sha $EXPECTED_SHA)"
 
       - name: Resolve base ref
         id: base

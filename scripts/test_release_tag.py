@@ -582,6 +582,33 @@ class ReleaseTagTests(unittest.TestCase):
         self.assertIn("invalid JSON", res.stderr)
         self.assertEqual(_git(self.origin, "tag", "-l", env=self.git_env), "")
 
+    def test_refuses_caller_run_without_script_fetching_workflow(self) -> None:
+        build_only_refs = [
+            {
+                "path": f"munhiny/berty-cicd/.github/workflows/build-and-push.yml@{self.sha3}",
+                "ref": "refs/heads/main",
+                "sha": self.sha3,
+            }
+        ]
+        res = self._run_script(
+            ["--caller-repo", "munhiny/berty-api", "--caller-run", "51090191502"],
+            {
+                f"repos/munhiny/berty-cicd/actions/runs?head_sha={self.sha3}&per_page=50": (
+                    0,
+                    self._cicd_runs_payload(self.sha3),
+                ),
+                "repos/munhiny/berty-api/actions/runs/51090191502": (
+                    0,
+                    self._caller_run_payload(
+                        51090191502, self.sha3, referenced_workflows=build_only_refs
+                    ),
+                ),
+            },
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("script-fetching workflow", res.stderr)
+        self.assertEqual(_git(self.origin, "tag", "-l", env=self.git_env), "")
+
 
 if __name__ == "__main__":
     unittest.main()

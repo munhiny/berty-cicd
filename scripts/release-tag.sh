@@ -240,6 +240,15 @@ if mismatched:
 names = sorted(
     {r["path"][len(prefix):].split("@", 1)[0] for r in ours}
 )
+script_fetchers = {"code-health.yml", "vuln-check.yml", "weekly-health.yml"}
+if not (set(names) & script_fetchers):
+    want = ", ".join(sorted(script_fetchers))
+    got = ", ".join(names)
+    sys.stderr.write(
+        f"release-tag: caller run {caller_repo}#{caller_run} did not exercise any "
+        f"script-fetching workflow (need at least one of {want}; exercised: {got})\n"
+    )
+    sys.exit(1)
 print(", ".join(names))
 ' "$CICD_REPO" "$TARGET_SHA" "$CALLER_REPO" "$CALLER_RUN" <<<"$CALLER_JSON")"
 fi
