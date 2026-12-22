@@ -121,11 +121,11 @@ class TestBuildAndPushSkipBuild(unittest.TestCase):
             r"\1true",
             wf,
         )
-        if bad_default != wf:
-            self.assertTrue(check_build_and_push_skip_build(bad_default))
+        self.assertNotEqual(bad_default, wf)
+        self.assertTrue(check_build_and_push_skip_build(bad_default))
         no_gate = wf.replace("!inputs.skip-build && ", "")
-        if no_gate != wf:
-            self.assertTrue(check_build_and_push_skip_build(no_gate))
+        self.assertNotEqual(no_gate, wf)
+        self.assertTrue(check_build_and_push_skip_build(no_gate))
 
 
 if __name__ == "__main__":
