@@ -19,9 +19,11 @@ import stat
 import sys
 from pathlib import Path
 
-USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
-BERTY_CICD_PREFIX = "munhiny/berty-cicd/.github/workflows/"
-VALID_REF_RE = re.compile(r"^@(?:v[1-9][0-9]*|[0-9a-f]{40})$")
+COMMENT_RE = re.compile(r"(?:^|\s)#.*$")
+REPO_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?i:munhiny/berty-cicd)[^\s\"',}\]]*")
+PINNED_TOKEN_RE = re.compile(
+    r"^(?i:munhiny/berty-cicd)/[^\s@\"',}\]]+@(?:v[1-9][0-9]*|[0-9a-f]{40})$"
+)
 
 
 def check_workflow_file(path: Path) -> tuple[list[str], int]:
@@ -30,21 +32,15 @@ def check_workflow_file(path: Path) -> tuple[list[str], int]:
     errors: list[str] = []
     ref_count = 0
     for lineno, line in enumerate(text.splitlines(), start=1):
-        match = USES_RE.match(line)
-        if not match:
-            continue
-        target = match.group(1).strip("\"'")
-        if not target.startswith(BERTY_CICD_PREFIX):
-            continue
-        ref_count += 1
-        rest = target.removeprefix(BERTY_CICD_PREFIX)
-        wf_name, at, ref = rest.partition("@")
-        full_ref = f"{at}{ref}" if at else ""
-        if not wf_name or not VALID_REF_RE.match(full_ref):
-            errors.append(
-                f"{path.name}:{lineno}: unpinned reference {target!r} "
-                "(expected @v<N> or 40-char lowercase commit SHA)"
-            )
+        code = COMMENT_RE.sub("", line)
+        for match in REPO_TOKEN_RE.finditer(code):
+            token = match.group(0)
+            ref_count += 1
+            if not PINNED_TOKEN_RE.match(token):
+                errors.append(
+                    f"{path.name}:{lineno}: unpinned reference {token!r} "
+                    "(expected /<path>@v<N> or /<path>@<40-char lowercase commit SHA>)"
+                )
     return errors, ref_count
 
 

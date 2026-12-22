@@ -82,6 +82,68 @@ jobs:
                     )
                     self.assertIn("ci.yaml:3:", proc.stderr)
 
+    def test_rejects_yaml_shape_case_and_action_path_bypasses(self) -> None:
+        cases = [
+            (
+                "mixed_case_owner_repo",
+                "jobs:\n  ci:\n    uses: Munhiny/Berty-CICD/.github/workflows/x.yml@main\n",
+            ),
+            (
+                "flow_mapping",
+                "jobs:\n  a: {uses: munhiny/berty-cicd/.github/workflows/x.yml@main}\n",
+            ),
+            (
+                "quoted_key",
+                'jobs:\n  ci:\n    "uses": munhiny/berty-cicd/.github/workflows/x.yml@main\n',
+            ),
+            (
+                "action_subpath_at_main",
+                "jobs:\n  ci:\n    steps:\n      - uses: munhiny/berty-cicd/actions/foo@main\n",
+            ),
+            (
+                "bare_repo_at_main",
+                "jobs:\n  ci:\n    steps:\n      - uses: munhiny/berty-cicd@main\n",
+            ),
+            (
+                "bare_repo_no_path_even_with_v1",
+                "jobs:\n  ci:\n    steps:\n      - uses: munhiny/berty-cicd@v1\n",
+            ),
+        ]
+        for label, content in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    wf_dir = root / ".github" / "workflows"
+                    wf_dir.mkdir(parents=True)
+                    (wf_dir / "ci.yml").write_text(content, encoding="utf-8")
+                    proc = run_check(root)
+                    self.assertEqual(
+                        proc.returncode,
+                        1,
+                        f"expected exit 1 for {label}, got {proc.returncode}, stdout={proc.stdout}, stderr={proc.stderr}",
+                    )
+
+    def test_accepts_pinned_mixed_case_flow_mapping_and_action_subpath(self) -> None:
+        sha = "b" * 40
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                f"""jobs:
+  a: {{uses: Munhiny/Berty-CICD/.github/workflows/app-ci.yml@v1}}
+  b:
+    "uses": munhiny/berty-cicd/actions/helper@{sha}
+  c:
+    steps:
+      - run: SRC="https://raw.githubusercontent.com/munhiny/berty-cicd/v1/scripts/check-secrets.sh"
+""",
+                encoding="utf-8",
+            )
+            proc = run_check(root)
+            self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
+            self.assertIn("2 berty-cicd reference(s)", proc.stdout)
+
     def test_missing_workflows_dir_passes_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             proc = run_check(Path(td))
