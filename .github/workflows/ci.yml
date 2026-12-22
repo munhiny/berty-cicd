@@ -42,6 +42,8 @@ jobs:
         run: uv run --no-project --python 3.12 scripts/test_workflow_pins.py
       - name: build-and-push frontend-check offline tests
         run: uv run --no-project --python 3.12 scripts/test_build_and_push_frontend_check.py
+      - name: check-image-packages offline tests
+        run: uv run --no-project --python 3.12 scripts/test_check_image_packages.py
 
   shellcheck-and-hygiene:
     runs-on: arc-runner-berty-cicd
