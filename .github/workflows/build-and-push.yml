@@ -157,8 +157,12 @@ jobs:
         run: |
           # Build frontend first if it exists (needed for go:embed); use subshell to preserve cwd.
           if [ -f "${{ inputs.node-working-directory }}/package.json" ] && [ "${{ inputs.node-working-directory }}" != "." ]; then
-            if node -e 'const s = require(process.argv[1]).scripts || {}; process.exit(s.build ? 0 : 1)' "${{ inputs.node-working-directory }}/package.json"; then
+            rc=0
+            node -e 'const fs = require("fs"); let pkg; try { pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch (err) { console.error("Failed to read/parse " + process.argv[1] + ": " + err.message); process.exit(2); } const s = (pkg && typeof pkg === "object" && pkg.scripts && typeof pkg.scripts === "object") ? pkg.scripts : {}; process.exit(s.build ? 0 : 1);' "${{ inputs.node-working-directory }}/package.json" || rc=$?
+            if [ "$rc" -eq 0 ]; then
               (cd "${{ inputs.node-working-directory }}" && npm ci --ignore-scripts && npm run build)
+            elif [ "$rc" -ne 1 ]; then
+              exit "$rc"
             fi
           fi
           go vet ./...
