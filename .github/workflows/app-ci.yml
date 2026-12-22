@@ -92,6 +92,16 @@ on:
         required: false
         type: boolean
         default: true
+      package-lock-path:
+        description: 'Optional committed OS package lockfile path; when present, built image packages must match before push'
+        required: false
+        type: string
+        default: 'image-packages.lock'
+      allow-no-pkg-db:
+        description: 'Allow images without a supported OS package database when package-lock-path is present'
+        required: false
+        type: boolean
+        default: false
     secrets:
       k8s-sync-token:
         description: 'Fine-grained PAT for the GitOps repository; unset skips the sync with a warning'
@@ -118,6 +128,8 @@ jobs:
       audit-level: ${{ inputs.audit-level }}
       skip-audit: ${{ inputs.skip-audit }}
       strict-lint: ${{ inputs.strict-lint }}
+      package-lock-path: ${{ inputs.package-lock-path }}
+      allow-no-pkg-db: ${{ inputs.allow-no-pkg-db }}
 
   vuln:
     permissions:

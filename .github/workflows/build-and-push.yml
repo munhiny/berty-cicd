@@ -69,6 +69,16 @@ on:
         required: false
         type: boolean
         default: true
+      package-lock-path:
+        description: 'Optional committed OS package lockfile path; when present, built image packages must match before push'
+        required: false
+        type: string
+        default: 'image-packages.lock'
+      allow-no-pkg-db:
+        description: 'Allow images without a supported OS package database when package-lock-path is present'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -234,6 +244,43 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
+      - name: Check for package lockfile
+        id: pkg_lock
+        env:
+          LOCK_PATH: ${{ inputs.package-lock-path }}
+        run: |
+          if [ -n "$LOCK_PATH" ] && [ -f "$LOCK_PATH" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch shared scripts
+        if: steps.pkg_lock.outputs.present == 'true'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .berty-cicd
+
+      - name: Verify shared scripts commit
+        if: steps.pkg_lock.outputs.present == 'true'
+        env:
+          EXPECTED_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EXPECTED_SHA" ]; then
+            echo "::error::job.workflow_sha is empty; refusing to run unpinned berty-cicd scripts"
+            exit 1
+          fi
+          EXPECTED_COMMIT="$(git -C .berty-cicd rev-parse --verify "${EXPECTED_SHA}^{commit}")"
+          ACTUAL_SHA="$(git -C .berty-cicd rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_COMMIT" ]; then
+            echo "::error::.berty-cicd HEAD ($ACTUAL_SHA) does not match job.workflow_sha ($EXPECTED_SHA -> $EXPECTED_COMMIT)"
+            exit 1
+          fi
+          echo "berty-cicd scripts verified at $ACTUAL_SHA (from job.workflow_sha $EXPECTED_SHA)"
+
       - name: Build image
         if: inputs.platforms == ''
         run: |
@@ -242,6 +289,22 @@ jobs:
             -t ${{ inputs.registry }}/${{ inputs.image-name }}:${{ github.sha }} \
             -f ${{ inputs.dockerfile }} \
             ${{ inputs.context }}
+
+      - name: Check image packages
+        if: inputs.platforms == '' && steps.pkg_lock.outputs.present == 'true'
+        env:
+          LOCK_PATH: ${{ inputs.package-lock-path }}
+          ALLOW_NO_DB: ${{ inputs.allow-no-pkg-db }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$ALLOW_NO_DB" = "true" ]; then
+            EXTRA_ARGS+=(--allow-no-pkg-db)
+          fi
+          python3 .berty-cicd/scripts/check-image-packages.py \
+            --image "${{ inputs.registry }}/${{ inputs.image-name }}:${{ github.sha }}" \
+            --lock "$LOCK_PATH" \
+            "${EXTRA_ARGS[@]}"
 
       - name: Push image
         if: inputs.platforms == ''
@@ -262,6 +325,30 @@ jobs:
           buildkitd-config-inline: |
             [registry."${{ inputs.registry }}"]
               http = true
+
+      - name: Check image packages (multi-arch native)
+        if: inputs.platforms != '' && steps.pkg_lock.outputs.present == 'true'
+        env:
+          LOCK_PATH: ${{ inputs.package-lock-path }}
+          ALLOW_NO_DB: ${{ inputs.allow-no-pkg-db }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --load \
+            -t "drift-check:${{ github.sha }}" \
+            -f ${{ inputs.dockerfile }} \
+            ${{ inputs.context }}
+          EXTRA_ARGS=()
+          if [ "$ALLOW_NO_DB" = "true" ]; then
+            EXTRA_ARGS+=(--allow-no-pkg-db)
+          fi
+          rc=0
+          python3 .berty-cicd/scripts/check-image-packages.py \
+            --image "drift-check:${{ github.sha }}" \
+            --lock "$LOCK_PATH" \
+            "${EXTRA_ARGS[@]}" || rc=$?
+          docker rmi -f "drift-check:${{ github.sha }}" >/dev/null 2>&1 || true
+          exit "$rc"
 
       - name: Build and push image (multi-arch)
         if: inputs.platforms != ''

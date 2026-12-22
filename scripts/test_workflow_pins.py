@@ -69,7 +69,7 @@ def check_build_and_push_skip_build(text: str) -> list[str]:
     """Verify build-and-push.yml exposes boolean skip-build (default false) and gates jobs.build."""
     errors: list[str] = []
     input_block = re.search(
-        r"(?ms)^      skip-build:\n((?:        .*\n)+)",
+        r"(?m)^      skip-build:\n((?:        [^\n]*\n)+)",
         text,
     )
     if not input_block:
