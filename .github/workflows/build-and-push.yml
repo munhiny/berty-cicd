@@ -26,6 +26,11 @@ on:
         required: false
         type: string
         default: 'localhost:5000'
+      dockerhub-mirror:
+        description: 'In-cluster Docker Hub pull-through cache host:port for multi-arch Buildx (matches docs/dockerhub-mirror.md)'
+        required: false
+        type: string
+        default: '10.96.0.51:5000'
       language:
         description: 'Comma-separated languages: node, go, python, or auto'
         required: false
@@ -330,10 +335,16 @@ jobs:
         if: inputs.platforms != ''
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
-          # The cluster registry is plain HTTP; buildx pushes directly from
-          # buildkitd, which needs its own insecure-registry marking.
+          # The cluster registry and the Docker Hub pull-through mirror are
+          # plain HTTP inside the cluster; buildkitd needs http = true on both
+          # while keeping HTTPS for docker.io itself so unreachable-mirror
+          # fallback to Docker Hub works.
           buildkitd-config-inline: |
             [registry."${{ inputs.registry }}"]
+              http = true
+            [registry."docker.io"]
+              mirrors = ["${{ inputs.dockerhub-mirror }}"]
+            [registry."${{ inputs.dockerhub-mirror }}"]
               http = true
 
       - name: Check image packages (multi-arch native)
