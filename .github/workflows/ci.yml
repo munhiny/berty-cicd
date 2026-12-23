@@ -44,6 +44,8 @@ jobs:
         run: uv run --no-project --python 3.12 scripts/test_check_workflow_pins.py
       - name: build-and-push frontend-check offline tests
         run: uv run --no-project --python 3.12 scripts/test_build_and_push_frontend_check.py
+      - name: build-and-push buildx-mirror offline tests
+        run: uv run --no-project --python 3.12 scripts/test_build_and_push_buildx_mirror.py
       - name: build-and-push latest-tag offline tests
         run: uv run --no-project --python 3.12 scripts/test_build_and_push_latest_tag.py
       - name: check-image-packages offline tests
