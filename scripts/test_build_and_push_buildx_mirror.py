@@ -13,6 +13,59 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "build-and-push.yml"
 EXPECTED_MIRROR = "10.96.0.51:5000"
 SAMPLE_REGISTRY = "10.96.0.50:5000"
 
+# Captured verbatim from origin/main at cb20173 (.github/workflows/build-and-push.yml).
+# Any change to the single-arch steps (name, if, env, or run) must fail the test.
+SINGLE_ARCH_FIXTURE_CB20173: dict[str, str] = {
+    "Build image": textwrap.dedent(
+        """\
+        - name: Build image
+          if: inputs.platforms == ''
+          run: |
+            docker build \\
+              -t ${{ inputs.registry }}/${{ inputs.image-name }}:${{ github.sha }} \\
+              -f ${{ inputs.dockerfile }} \\
+              ${{ inputs.context }}
+        """
+    ).rstrip(),
+    "Check image packages": textwrap.dedent(
+        """\
+        - name: Check image packages
+          if: inputs.platforms == '' && steps.pkg_lock.outputs.present == 'true'
+          env:
+            LOCK_PATH: ${{ inputs.package-lock-path }}
+            ALLOW_NO_DB: ${{ inputs.allow-no-pkg-db }}
+          run: |
+            set -euo pipefail
+            EXTRA_ARGS=()
+            if [ "$ALLOW_NO_DB" = "true" ]; then
+              EXTRA_ARGS+=(--allow-no-pkg-db)
+            fi
+            python3 "${RUNNER_TEMP}/check-image-packages.py" \\
+              --image "${{ inputs.registry }}/${{ inputs.image-name }}:${{ github.sha }}" \\
+              --lock "$LOCK_PATH" \\
+              "${EXTRA_ARGS[@]}"
+        """
+    ).rstrip(),
+    "Push image": textwrap.dedent(
+        """\
+        - name: Push image
+          if: inputs.platforms == ''
+          env:
+            EVENT_NAME: ${{ github.event_name }}
+            GIT_REF: ${{ github.ref }}
+            IMAGE_BASE: ${{ inputs.registry }}/${{ inputs.image-name }}
+            IMAGE_SHA: ${{ github.sha }}
+          run: |
+            set -euo pipefail
+            docker push "${IMAGE_BASE}:${IMAGE_SHA}"
+            if [ "$EVENT_NAME" = "push" ] && [ "$GIT_REF" = "refs/heads/main" ]; then
+              docker tag "${IMAGE_BASE}:${IMAGE_SHA}" "${IMAGE_BASE}:latest"
+              docker push "${IMAGE_BASE}:latest"
+            fi
+        """
+    ).rstrip(),
+}
+
 
 def extract_dockerhub_mirror_default(workflow_text: str) -> str | None:
     lines = workflow_text.splitlines()
@@ -45,15 +98,18 @@ def extract_step_block(workflow_text: str, step_name: str) -> str:
     indent = len(lines[start]) - len(lines[start].lstrip())
     block = [lines[start]]
     for line in lines[start + 1 :]:
+        stripped = line.strip()
         if (
-            line.strip().startswith("- name:")
+            stripped.startswith("- name:")
             and (len(line) - len(line.lstrip())) == indent
         ):
+            break
+        if stripped.startswith("#") and (len(line) - len(line.lstrip())) == indent:
             break
         if line and not line.startswith(" " * indent):
             break
         block.append(line)
-    return "\n".join(block)
+    return textwrap.dedent("\n".join(block)).rstrip()
 
 
 def extract_buildkitd_config_inline(step_block: str) -> str:
@@ -88,20 +144,16 @@ def validate_buildx_mirror(workflow_text: str) -> list[str]:
             f"{EXPECTED_MIRROR} must be defined once in build-and-push.yml, found {literal_hits} occurrences"
         )
 
-    # Single-arch steps must stay untouched and strictly gated on inputs.platforms == ''.
-    for step_name in ("Build image", "Check image packages", "Push image"):
+    # Single-arch steps must match the cb20173 baseline fixture verbatim (name, if, env, run).
+    for step_name, want_block in SINGLE_ARCH_FIXTURE_CB20173.items():
         try:
             blk = extract_step_block(workflow_text, step_name)
         except ValueError as exc:
             errors.append(str(exc))
             continue
-        if "inputs.platforms == ''" not in blk:
+        if blk != want_block:
             errors.append(
-                f"single-arch step {step_name!r} lost inputs.platforms == '' gate"
-            )
-        if "buildx" in blk.lower() or "dockerhub-mirror" in blk:
-            errors.append(
-                f"single-arch step {step_name!r} must not reference buildx or dockerhub-mirror"
+                f"single-arch step {step_name!r} drifted from cb20173 fixture"
             )
 
     try:
@@ -202,6 +254,26 @@ class BuildxMirrorWorkflowTests(unittest.TestCase):
         bad_toml = base.replace('[registry."docker.io"]', '[registry."docker.io')
         self.assertTrue(
             any("invalid TOML" in e for e in validate_buildx_mirror(bad_toml))
+        )
+
+        # Break 7: single-arch if condition edited (reviewer probe: == '' -> == '' && true).
+        bad_single_if = base.replace(
+            "if: inputs.platforms == ''", "if: inputs.platforms == '' && true"
+        )
+        errs_if = validate_buildx_mirror(bad_single_if)
+        for step_name in SINGLE_ARCH_FIXTURE_CB20173:
+            self.assertTrue(
+                any(step_name in e and "drifted" in e for e in errs_if),
+                f"expected drift error for {step_name}, got {errs_if!r}",
+            )
+
+        # Break 8: single-arch run command edited.
+        bad_single_run = base.replace("docker build \\", "docker build --pull \\")
+        self.assertTrue(
+            any(
+                "Build image" in e and "drifted" in e
+                for e in validate_buildx_mirror(bad_single_run)
+            )
         )
 
 
